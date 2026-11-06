@@ -1,0 +1,12 @@
+# Configuración local de herramientas
+.claude/
+
+# Variables privadas; la configuración conocida del prototipo sí se versiona
+.env*
+!.env.example
+!.env.dev
+
+# Archivos temporales y registros
+*.log
+.DS_Store
+Thumbs.db
