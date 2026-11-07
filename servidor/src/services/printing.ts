@@ -3,6 +3,7 @@ import { DomainError, notFound } from '../errors.ts';
 import { formatPesos, suggestedTip } from '../domain/pricing.ts';
 import { type Actor, assertCan, audit } from './auth.ts';
 import { attentionLabel, computeAccount, requireAttention } from './attentions.ts';
+import { assertSelectionIsUnambiguous } from './payments.ts';
 
 export type PrintDestination = 'kitchen' | 'bar' | 'cashier';
 export type PhysicalPrinter = 'kitchen' | 'cashier';
@@ -14,7 +15,7 @@ export const PRINTER_FOR: Record<PrintDestination, PhysicalPrinter> = {
   cashier: 'cashier',
 };
 
-const HEADERS: Record<'kitchen' | 'bar', string> = { kitchen: 'COCINA', bar: '*** BARMAN ***' };
+const HEADERS: Record<'kitchen' | 'bar', string> = { kitchen: 'COMANDA DE COCINA', bar: '*** BARMAN ***' };
 
 export class PrinterError extends Error {
   /** true solo si es seguro que no salió papel; permite reintentar sin duplicar. */
@@ -77,6 +78,40 @@ function renderUnits(db: Db, units: any[]): string[] {
   return lines;
 }
 
+/** La comanda agrupa cada destino y suma sus entradas sin perder observaciones. */
+function renderKitchen(db: Db, attentionId: number, units: any[]): string[] {
+  const attention = requireAttention(db, attentionId);
+  const label = attentionLabel(db, attentionId);
+  const lines: string[] = [];
+  for (const destination of ['dine_in', 'takeaway'] as const) {
+    const selected = units.filter((unit) => unit.destination === destination);
+    if (!selected.length) continue;
+    if (lines.length) lines.push('');
+    if (destination === 'dine_in') lines.push(label);
+    else if (attention.kind === 'takeaway') lines.push(attention.label ? `${attention.label} - Para llevar` : label);
+    else lines.push(`Para llevar (${label})`);
+
+    const groups = new Map<string, { unit: any; extras: string[]; count: number }>();
+    const starters = new Map<string, number>();
+    for (const unit of selected) {
+      const extras = db.all<{ description: string }>("SELECT description FROM item_extras WHERE item_id = ? AND status = 'active' ORDER BY id", unit.id).map((extra) => extra.description);
+      const key = JSON.stringify([unit.name, unit.sides_json, unit.notes, extras]);
+      const group = groups.get(key);
+      if (group) group.count++;
+      else groups.set(key, { unit, extras, count: 1 });
+      if (unit.starter) starters.set(unit.starter, (starters.get(unit.starter) ?? 0) + 1);
+    }
+    for (const { unit, extras, count } of groups.values()) {
+      const sides: string[] = JSON.parse(unit.sides_json);
+      lines.push(`${count} x ${unit.name}${sides.length ? ` -> ${sides.join(' + ')}` : ''}`);
+      if (unit.notes) lines.push(`    Obs: ${unit.notes}`);
+      for (const extra of extras) lines.push(`    + ${extra}`);
+    }
+    for (const [starter, count] of starters) lines.push(`${count} x ${starter}`);
+  }
+  return lines;
+}
+
 /** Comandas de un pedido, una por destino. Las bebidas normales no generan impresión. */
 export function enqueueOrderTickets(db: Db, orderId: number): number[] {
   const order = db.get('SELECT * FROM orders WHERE id = ?', orderId);
@@ -87,10 +122,9 @@ export function enqueueOrderTickets(db: Db, orderId: number): number[] {
     if (selected.length === 0) continue;
     const payload = [
       HEADERS[destination],
-      `Pedido #${orderId} - ${attentionLabel(db, order.attention_id)}`,
-      clock(),
+      ...(destination === 'bar' ? [`Pedido #${orderId} - ${attentionLabel(db, order.attention_id)}`, clock()] : []),
       '',
-      ...renderUnits(db, selected),
+      ...(destination === 'kitchen' ? renderKitchen(db, order.attention_id, selected) : renderUnits(db, selected)),
     ].join('\n');
     jobs.push(addJob(db, { destination, kind: 'order', attentionId: order.attention_id, orderId, payload }));
   }
@@ -119,7 +153,7 @@ export function enqueueVoidNotice(db: Db, items: any[], reason: string): void {
 }
 
 /** Imprime la cuenta vigente. Imprimirla no registra ningún pago. */
-export function requestBill(db: Db, actor: Actor, attentionId: number) {
+export function requestBill(db: Db, actor: Actor, attentionId: number, itemIds?: number[]) {
   assertCan(db, actor, 'attention.bill');
   return db.tx(() => {
     const attention = requireAttention(db, attentionId);
@@ -130,12 +164,20 @@ export function requestBill(db: Db, actor: Actor, attentionId: number) {
     if (account.pendingPrices > 0) {
       throw new DomainError('PRICES_PENDING', 'Completa los precios pendientes antes de emitir la cuenta', 409, account);
     }
+    let units = db.all("SELECT * FROM order_items WHERE attention_id = ? AND status = 'active' ORDER BY id", attentionId);
+    if (itemIds) {
+      assertSelectionIsUnambiguous(db, attentionId);
+      if (!itemIds.length || new Set(itemIds).size !== itemIds.length) throw new DomainError('INVALID_SELECTION', 'Selecciona productos sin repetir');
+      units = units.filter((unit) => itemIds.includes(unit.id));
+      if (units.length !== itemIds.length) throw new DomainError('INVALID_SELECTION', 'Hay productos que ya no están disponibles');
+      for (const unit of units) if (db.get('SELECT 1 FROM payment_items WHERE item_id = ?', unit.id)) throw new DomainError('ITEM_ALREADY_PAID', `«${unit.name}» ya fue pagado`, 409);
+    }
+    const amount = itemIds ? units.reduce((sum, unit) => sum + unit.price + unit.surcharge + db.get("SELECT COALESCE(SUM(price), 0) AS n FROM item_extras WHERE item_id = ? AND status = 'active'", unit.id).n, 0) : account.charges;
+    if (itemIds && amount > account.balance) throw new DomainError('OVERCHARGE', 'La selección supera el saldo pendiente', 409);
     const percent = Number(db.get("SELECT value FROM settings WHERE key = 'tip_percent'").value);
-    const tip = suggestedTip(account.charges, percent);
-    const totals = { totalWithoutTip: account.charges, suggestedTip: tip, totalWithTip: account.charges + tip };
-
-    const units = db.all("SELECT * FROM order_items WHERE attention_id = ? AND status = 'active' ORDER BY id", attentionId);
-    const lines = [`CUENTA - ${attentionLabel(db, attentionId)}`, clock(), ''];
+    const tip = suggestedTip(amount, percent);
+    const totals = { totalWithoutTip: amount, suggestedTip: tip, totalWithTip: amount + tip };
+    const lines = [`${itemIds ? 'CUENTA POR SEPARADO' : 'CUENTA'} - ${attentionLabel(db, attentionId)}`, clock(), ''];
     for (const unit of units) {
       lines.push(`${unit.name}  ${formatPesos(unit.price)}`);
       if (unit.surcharge > 0) lines.push(`    Recargo para llevar  ${formatPesos(unit.surcharge)}`);
@@ -145,7 +187,7 @@ export function requestBill(db: Db, actor: Actor, attentionId: number) {
     lines.push('', `Total sin propina: ${formatPesos(totals.totalWithoutTip)}`);
     lines.push(`Propina sugerida (${percent}%): ${formatPesos(totals.suggestedTip)}`);
     lines.push(`Total con propina: ${formatPesos(totals.totalWithTip)}`);
-    if (account.applied > 0) {
+    if (!itemIds && account.applied > 0) {
       lines.push('', `Pagado: ${formatPesos(account.applied)}`, `Saldo sin propina: ${formatPesos(account.balance)}`);
     }
 

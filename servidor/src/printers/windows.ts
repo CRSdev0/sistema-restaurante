@@ -25,7 +25,11 @@ export function windowsPrinter(printerName: string, fontScale = 1): PrinterDrive
       if (process.platform !== 'win32') throw new PrinterError('La impresión USB de Windows requiere Windows', true);
       if (!printerName.trim()) throw new PrinterError('Falta el nombre de la impresora de Windows', true);
       if (!Number.isFinite(fontScale) || fontScale < 0.5 || fontScale > 4) throw new PrinterError('Tamaño de letra inválido', true);
-      const input = JSON.stringify({ printerName, fontScale, lines: ticketLines(text, Math.floor(48 / fontScale)) });
+      const lines = ticketLines(text, Math.floor(48 / fontScale));
+      // Solo el encabezado generado por el sistema usa letra doble; también en copias.
+      const headerIndex = lines[0] === '*** COPIA ***' ? 1 : 0;
+      const largeLines = ['COMANDA COCINA', 'COMANDA DE COCINA'].includes(lines[headerIndex]) ? [headerIndex] : [];
+      const input = JSON.stringify({ printerName, fontScale, lines, largeLines });
       await new Promise<void>((resolve, reject) => {
         const child = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', HELPER], {
           windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],

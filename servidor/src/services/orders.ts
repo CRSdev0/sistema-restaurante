@@ -33,8 +33,11 @@ export type OrderLine = {
 export type OrderInput = {
   clientRequestId?: string;
   clientCreatedAt?: string;
+  clientWasOffline?: boolean;
   attentionId?: number;
   tableId?: number;
+  /** Estado observado en el teléfono; null significa que la mesa se veía libre. */
+  expectedAttentionId?: number | null;
   lines: OrderLine[];
 };
 
@@ -173,7 +176,7 @@ const multiset = (rows: { key: string }[]): string => rows.map((row) => row.key)
 /** Detecta si caja ya cargó a mano un pedido idéntico mientras el teléfono estaba desconectado. */
 function findManualDuplicate(db: Db, actor: Actor, attentionId: number, input: OrderInput): number | null {
   if (!input.clientCreatedAt) return null;
-  if (Date.now() - Date.parse(input.clientCreatedAt) < OFFLINE_THRESHOLD_MS) return null;
+  if (!input.clientWasOffline && Date.now() - Date.parse(input.clientCreatedAt) < OFFLINE_THRESHOLD_MS) return null;
   const incoming = multiset(
     input.lines.flatMap((line) =>
       Array.from({ length: line.quantity }, () => ({ key: line.productId ? `p${line.productId}` : `n${line.customName}` })),
@@ -204,6 +207,7 @@ type Target = { attentionId: number | null; tableId?: number } | { conflict: str
 function resolveTarget(db: Db, input: OrderInput): Target {
   if (input.attentionId) {
     const attentionId = resolveMerged(db, input.attentionId);
+    if (input.clientRequestId && attentionId !== input.attentionId) return { conflict: 'attention_merged', detail: `La atención #${input.attentionId} fue unida a otra; caja debe revisar el pedido` };
     const attention = requireAttention(db, attentionId);
     if (!isActive(attention.status)) {
       return { conflict: 'attention_closed', detail: `El pedido era para la atención #${input.attentionId}, que ya no está abierta` };
@@ -212,8 +216,11 @@ function resolveTarget(db: Db, input: OrderInput): Target {
   }
   if (!input.tableId) throw invalid('TARGET_REQUIRED', 'Indica la mesa o la atención del pedido');
   const active = activeAttentionForTable(db, input.tableId);
+  if (input.expectedAttentionId !== undefined && input.expectedAttentionId !== active) {
+    return { conflict: 'stale_table', detail: 'La ocupación de la mesa cambió desde que se consultó en el teléfono; caja debe revisar el pedido' };
+  }
   // Solo un pedido realmente atrasado se revisa: dos meseros en una misma mesa no son un conflicto.
-  if (input.clientCreatedAt && Date.now() - Date.parse(input.clientCreatedAt) >= OFFLINE_THRESHOLD_MS) {
+  if (input.clientCreatedAt && (input.clientWasOffline || Date.now() - Date.parse(input.clientCreatedAt) >= OFFLINE_THRESHOLD_MS)) {
     const closedLater = db.get(
       `SELECT a.id FROM attentions a JOIN attention_tables t ON t.attention_id = a.id
        WHERE t.table_id = ? AND a.closed_at > ? LIMIT 1`,

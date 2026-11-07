@@ -293,7 +293,7 @@ export async function composeView(target) {
         'div',
         { class: 'page-head' },
         h('a', { href: back }, 'Volver'),
-        h('h1', {}, `Agregar pedido: ${title}`),
+        h('h1', {}, `Agregar Comida o Bebestible: ${title}`),
       ),
       h(
         'div',

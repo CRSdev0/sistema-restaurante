@@ -47,18 +47,30 @@ public static class RestaurantPrinter {
 
     // 576 puntos imprimibles para rollo de 80 mm, 48 columnas.
     // Bandas pequeñas para no desbordar el búfer de la impresora.
-    public static byte[] Render(string[] lines, double scale) {
-        int lineHeight = (int)Math.Ceiling(26 * scale);
+    public static byte[] Render(string[] lines, double scale, int[] largeLines) {
         // El límite es en puntos, no en líneas: ampliar la letra no amplía cada bloque.
         // Algunas POS80 no admiten bloques raster altos aunque Windows los acepte.
-        int linesPerBand = Math.Max(1, 128 / lineHeight);
         using (var stream = new MemoryStream())
-        using (var font = new Font("Consolas", (float)(20 * scale), FontStyle.Regular, GraphicsUnit.Pixel))
         using (var format = (StringFormat)StringFormat.GenericTypographic.Clone()) {
             stream.Write(new byte[] { 27, 64, 27, 97, 0 }, 0, 5);
-            for (int start = 0; start < lines.Length; start += linesPerBand) {
-                int count = Math.Min(linesPerBand, lines.Length - start);
+            for (int start = 0; start < lines.Length;) {
+                bool large = Array.IndexOf(largeLines, start) >= 0;
+                // El encabezado fijo es ASCII: usar texto nativo evita enviar su imagen raster.
+                if (large && (lines[start] == "COMANDA DE COCINA" || lines[start] == "COMANDA COCINA")) {
+                    byte[] heading = System.Text.Encoding.ASCII.GetBytes(lines[start] + "\n");
+                    stream.Write(new byte[] { 27, 33, 48 }, 0, 3);
+                    stream.Write(heading, 0, heading.Length);
+                    stream.Write(new byte[] { 27, 33, 0 }, 0, 3);
+                    start++;
+                    continue;
+                }
+                double lineScale = large ? Math.Max(scale, 2) : scale;
+                int lineHeight = (int)Math.Ceiling(26 * lineScale);
+                int count = 1;
+                while (start + count < lines.Length && count < Math.Max(1, 128 / lineHeight)
+                    && (Array.IndexOf(largeLines, start + count) >= 0) == large) count++;
                 int height = count * lineHeight;
+                using (var font = new Font("Consolas", (float)(20 * lineScale), FontStyle.Regular, GraphicsUnit.Pixel))
                 using (var bitmap = new Bitmap(576, height)) {
                     using (var graphics = Graphics.FromImage(bitmap)) {
                         graphics.Clear(Color.White);
@@ -71,10 +83,15 @@ public static class RestaurantPrinter {
                         for (int x = 0; x < 576; x++)
                             if (bitmap.GetPixel(x, y).R < 128)
                                 pixels[y * 72 + x / 8] |= (byte)(128 >> (x % 8));
-                    byte[] command = { 29, 118, 48, 0, 72, 0, (byte)(height % 256), (byte)(height / 256) };
-                    stream.Write(command, 0, command.Length);
-                    stream.Write(pixels, 0, pixels.Length);
+                    // Limitar también el tamaño en bytes ayuda a impresoras con búfer pequeño.
+                    for (int row = 0; row < height; row += 24) {
+                        int bandHeight = Math.Min(24, height - row);
+                        byte[] command = { 29, 118, 48, 0, 72, 0, (byte)bandHeight, 0 };
+                        stream.Write(command, 0, command.Length);
+                        stream.Write(pixels, row * 72, bandHeight * 72);
+                    }
                 }
+                start += count;
             }
             // Avance y corte parcial; no se envían órdenes de apertura de cajón.
             byte[] ending = { 27, 100, 4, 29, 86, 1 };
@@ -84,7 +101,9 @@ public static class RestaurantPrinter {
     }
 }
 '@
-    $bytes = [RestaurantPrinter]::Render([string[]]$request.lines, $fontScale)
+    [int[]]$largeLines = @()
+    if ($null -ne $request.largeLines) { $largeLines = [int[]]$request.largeLines }
+    $bytes = [RestaurantPrinter]::Render([string[]]$request.lines, $fontScale, $largeLines)
     if ($request.renderOnly -eq $true) {
         @{ ok = $true; data = [Convert]::ToBase64String($bytes) } | ConvertTo-Json -Compress
         exit 0

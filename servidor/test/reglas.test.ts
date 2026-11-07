@@ -47,6 +47,32 @@ test('División por unidades: no se cobra dos veces la misma unidad', () => {
   assert.equal(computeAccount(db, attentionId).balance, 0);
 });
 
+test('Cuenta por separado imprime la selección y bloquea productos solo tras el pago', () => {
+  const context = setup();
+  const { db, cashier } = context;
+  const attentionId = table(context);
+  const [first, second] = getAttention(db, attentionId).items;
+  const bill = requestBill(db, cashier, attentionId, [first.id]);
+  assert.equal(bill.totalWithoutTip, 8000);
+  assert.equal(bill.suggestedTip, 800);
+  assert.equal((bill.payload.match(/Carne al jugo/g) ?? []).length, 1);
+  assert.equal(getAttention(db, attentionId).items[0].paid_by_selection, false);
+  registerPayment(db, cashier, { attentionId, method: 'card', amountPaid: 8000, itemIds: [first.id] });
+  assert.throws(() => requestBill(db, cashier, attentionId, [first.id]), { code: 'ITEM_ALREADY_PAID' });
+  assert.equal(requestBill(db, cashier, attentionId, [second.id]).totalWithoutTip, 8000);
+  db.close();
+});
+
+test('Cuenta por productos rechaza pagos anteriores sin asignación', () => {
+  const context = setup();
+  const { db, cashier } = context;
+  const attentionId = table(context);
+  registerPayment(db, cashier, { attentionId, method: 'card', amountPaid: 1000 });
+  const item = getAttention(db, attentionId).items[0];
+  assert.throws(() => requestBill(db, cashier, attentionId, [item.id]), { code: 'UNASSIGNED_PAYMENT' });
+  db.close();
+});
+
 test('División en partes iguales: la propina de cada parte se calcula sobre esa parte', () => {
   const context = setup();
   const { db, cashier } = context;

@@ -22,6 +22,67 @@ async function start() {
   return { db, app, call, admin, adminToken: login.body.token as string };
 }
 
+test('Teléfono asignado identifica al mesero sin PIN y la revocación corta el acceso', async () => {
+  const { db, app, call, adminToken } = await start();
+  try {
+    const waiter = await call('POST', '/api/users', adminToken, { name: 'Mesero 1', role: 'waiter', pin: '1111' });
+    const device = await call('POST', '/api/devices', adminToken, { name: 'Teléfono 1', waiterUserId: waiter.body.id });
+    const phone = (method: 'GET' | 'POST', url: string, payload?: object) => app.inject({ method, url, headers: { authorization: `Device ${device.body.token}` }, payload });
+    const me = await phone('GET', '/api/me');
+    assert.equal(me.statusCode, 200);
+    assert.equal(me.json().user.name, 'Mesero 1');
+    assert.equal((await phone('POST', '/api/day/open', { openingFloat: 0 })).statusCode, 403);
+    await call('POST', `/api/devices/${device.body.id}/revoke`, adminToken);
+    assert.equal((await phone('GET', '/api/me')).statusCode, 401);
+  } finally {
+    await app.close();
+    db.close();
+  }
+});
+
+test('Vinculación con PIN de caja asigna identidades exclusivas y rechaza HTTP remoto', async () => {
+  const { db, app, admin } = await start();
+  try {
+    const remote = await app.inject({ method: 'POST', url: '/api/mobile/pair', remoteAddress: '192.168.1.50', payload: { cashierId: admin.userId, pin: admin.pin, name: 'Mesero 1' } });
+    assert.equal(remote.statusCode, 403);
+    const pair = (name: string, pin = admin.pin) => app.inject({ method: 'POST', url: '/api/mobile/pair', payload: { cashierId: admin.userId, pin, name } });
+    assert.equal((await pair('Mesero 1', '0000')).statusCode, 401);
+    const first = await pair('Mesero 1');
+    assert.equal(first.statusCode, 200);
+    const second = await pair('Mesero 2');
+    assert.equal(second.statusCode, 200);
+    assert.notEqual(first.json().waiter.id, second.json().waiter.id);
+    assert.notEqual(first.json().token, second.json().token);
+    assert.equal((await pair('Mesero 1')).statusCode, 409);
+    const me = await app.inject({ method: 'GET', url: '/api/me', headers: { authorization: `Device ${first.json().token}` } });
+    assert.equal(me.json().user.name, 'Mesero 1');
+    const other = await app.inject({ method: 'GET', url: '/api/me', headers: { authorization: `Device ${second.json().token}` } });
+    assert.equal(other.json().user.name, 'Mesero 2');
+    const leaked = await app.inject({ method: 'GET', url: '/api/me', remoteAddress: '192.168.1.50', headers: { authorization: `Device ${first.json().token}` } });
+    assert.equal(leaked.statusCode, 403);
+  } finally { await app.close(); db.close(); }
+});
+
+test('Dos teléfonos envían a la misma atención con identidades distintas', async () => {
+  const { db, app, call, admin, adminToken } = await start();
+  try {
+    await call('POST', '/api/day/open', adminToken, { openingFloat: 0 });
+    const product = await call('POST', '/api/catalog/products', adminToken, { name: 'Plato', category: 'Carta', kind: 'carta', price: 5000 });
+    const pair = (name: string) => app.inject({ method: 'POST', url: '/api/mobile/pair', payload: { cashierId: admin.userId, pin: admin.pin, name } });
+    const first = (await pair('Mesero 1')).json();
+    const second = (await pair('Mesero 2')).json();
+    const order = (token: string, body: object) => app.inject({ method: 'POST', url: '/api/orders', headers: { authorization: `Device ${token}` }, payload: body });
+    const lines = [{ productId: product.body.id, quantity: 1, destination: 'dine_in' }];
+    const sent1 = await order(first.token, { tableId: 1, expectedAttentionId: null, clientRequestId: 'p-1', lines });
+    assert.equal(sent1.statusCode, 200);
+    const sent2 = await order(second.token, { attentionId: sent1.json().attentionId, clientRequestId: 'p-2', lines });
+    assert.equal(sent2.statusCode, 200);
+    assert.equal(sent2.json().attentionId, sent1.json().attentionId);
+    const names = db.all<{ name: string }>('SELECT u.name FROM orders o JOIN users u ON u.id=o.created_by ORDER BY o.id').map((row) => row.name);
+    assert.deepEqual(names, ['Mesero 1', 'Mesero 2']);
+  } finally { await app.close(); db.close(); }
+});
+
 test('Flujo completo por la API: de abrir caja a cerrar el día', async () => {
   const { call, adminToken: token, app } = await start();
 

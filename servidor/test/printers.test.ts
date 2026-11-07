@@ -29,7 +29,7 @@ test('Raster USB: tamaños enteros y fraccionarios respetan bandas de 128 puntos
       const width = bytes.readUInt16LE(offset + 4);
       const height = bytes.readUInt16LE(offset + 6);
       assert.equal(width, 72);
-      assert.ok(height > 0 && height <= 128, `Banda demasiado alta: ${height}`);
+      assert.ok(height > 0 && height <= 24, `Banda demasiado alta: ${height}`);
       totalHeight += height;
       offset += 8 + width * height;
     }
@@ -45,6 +45,28 @@ test('Ticket USB: conserva español, limita el ancho y elimina controles de impr
   assert.equal(lines.join(''), 'á'.repeat(100));
   assert.deepEqual(ticketLines('uno\n\ndos\n'), ['uno', '', 'dos', '']);
   assert.throws(() => ticketLines('texto', 0));
+});
+
+test('USB: título de cocina en texto nativo doble y platos en raster', { skip: process.platform !== 'win32' }, () => {
+  const helper = fileURLToPath(new URL('../scripts/windows-print.ps1', import.meta.url));
+  const result = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', helper], {
+    windowsHide: true, encoding: 'utf8', timeout: 30_000,
+    input: JSON.stringify({ renderOnly: true, fontScale: 1, lines: ['COMANDA DE COCINA', 'Plato'], largeLines: [0] }),
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const bytes = Buffer.from(JSON.parse(result.stdout).data, 'base64');
+  const heading = Buffer.from('COMANDA DE COCINA\n', 'ascii');
+  assert.deepEqual([...bytes.subarray(5, 8)], [27, 33, 48]);
+  assert.deepEqual(bytes.subarray(8, 8 + heading.length), heading);
+  assert.deepEqual([...bytes.subarray(8 + heading.length, 11 + heading.length)], [27, 33, 0]);
+  let offset = 11 + heading.length;
+  const heights: number[] = [];
+  while (bytes[offset] === 29 && bytes[offset + 1] === 118) {
+    const height = bytes.readUInt16LE(offset + 6);
+    heights.push(height);
+    offset += 8 + 72 * height;
+  }
+  assert.deepEqual(heights, [24, 2]);
 });
 
 test('Cada impresora tiene configuración propia; cocina no cambia al conectar caja por USB', async () => {

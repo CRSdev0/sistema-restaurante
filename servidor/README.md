@@ -20,13 +20,15 @@ npm run typecheck
 
 Con el servidor en marcha, la caja se abre en `http://localhost:3000`.
 
+Para la aplicación de meseros, la central también abre HTTPS en el puerto 3443 y genera una identidad TLS persistente en `DATA_DIR/mobile-tls`. La vinculación y las instrucciones de red se describen en [android/README.md](../android/README.md).
+
 Para ensayar sin tocar los datos reales:
 
 ```bash
 npm run dev
 ```
 
-Usa la carpeta `data-dev` y carga personal y catálogo de ejemplo (sus PIN están en `scripts/dev.ts`). La configuración actual de `.env.dev` imprime cuentas y comandas del barman en **POS80 USB**; las comandas de cocina se escriben en `data-dev/impresora-cocina.txt`. Para empezar de cero, borra `data-dev`.
+Usa la carpeta `data-dev` y carga personal y catálogo de ejemplo (sus PIN están en `scripts/dev.ts`). La configuración actual de `.env.dev` imprime cuentas y comandas de cocina y del barman en **POS80 USB**. Para empezar de cero, borra `data-dev`.
 
 Con `npm start`, en el primer arranque se crea el usuario `Administrador` y su PIN temporal se muestra una sola vez en la consola.
 
@@ -43,6 +45,8 @@ El botón y su ruta no están habilitados en el arranque normal. La limpieza se 
 | `DATA_DIR` | `data` | Carpeta de la base de datos y los respaldos |
 | `PORT` | `3000` | Puerto del servidor |
 | `HOST` | `0.0.0.0` | Interfaz de red donde escucha |
+| `MOBILE_HOST` | `0.0.0.0` | Interfaz del servidor HTTPS de teléfonos |
+| `MOBILE_PORT` | `3443` | Puerto del servidor HTTPS de teléfonos |
 | `PRINTER_DRIVER` | sin definir | `file` escribe las comandas en archivos, solo para desarrollo |
 | `PRINTER_CASHIER_DRIVER` | hereda `PRINTER_DRIVER` | `windows`, `file` o `unconfigured` para caja y barman |
 | `PRINTER_CASHIER_NAME` | sin definir | Nombre exacto de la cola de Windows, actualmente `POS80 USB` |
@@ -62,9 +66,9 @@ npm run printer:test
 npm run dev
 ```
 
-El primer comando imprime un ticket de diagnóstico sin registrar una venta. El segundo inicia el prototipo en `http://localhost:3000` con impresión real para caja y barman. Para volver a simular toda la impresión, cambiar `PRINTER_CASHIER_DRIVER=file` en `.env.dev` y reiniciar.
+El primer comando imprime un ticket de diagnóstico sin registrar una venta. El segundo inicia el prototipo en `http://localhost:3000` con impresión real para cocina, caja y barman. Para simular toda la impresión, cambiar `PRINTER_CASHIER_DRIVER=file` y `PRINTER_KITCHEN_DRIVER=file` en `.env.dev` y reiniciar.
 
-Los tickets usan ESC/POS raster, con 576 puntos de ancho para papel de 80 mm, 48 columnas, avance y corte parcial. Las tildes y la ñ se dibujan en Windows, por lo que no dependen de la página de códigos de la impresora. El texto de productos y observaciones no se interpreta como órdenes de la impresora. Se requiere Windows PowerShell 5.1 y el servicio Cola de impresión; no hace falta instalar paquetes npm adicionales.
+Los tickets usan ESC/POS raster, con 576 puntos de ancho para papel de 80 mm, avance y corte parcial; el encabezado fijo de cocina usa texto ESC/POS nativo. Las tildes y la ñ de los productos se dibujan en Windows, por lo que no dependen de la página de códigos de la impresora. El texto de productos y observaciones no se interpreta como órdenes de la impresora. Se requiere Windows PowerShell 5.1 y el servicio Cola de impresión; no hace falta instalar paquetes npm adicionales para el puente de impresión.
 
 El estado **Enviada** significa que Windows aceptó el trabajo, no confirma que haya salido papel. Si ocurre un fallo después de iniciar el envío, queda **Resultado incierto** y no se repite automáticamente. Revisar primero el papel y la cola de Windows desde Configuración > Impresoras y escáneres > POS80 USB. Si es necesario, usar la reimpresión como copia en **Pendientes**.
 

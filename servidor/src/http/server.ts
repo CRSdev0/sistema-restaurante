@@ -1,4 +1,6 @@
 import { fileURLToPath } from 'node:url';
+import { networkInterfaces } from 'node:os';
+import { mobileQr } from '../mobile-qr.ts';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { z, ZodError } from 'zod';
@@ -26,8 +28,10 @@ const idParam = z.object({ id: z.coerce.number().int().positive() });
 const orderSchema = z.object({
   clientRequestId: text(100).optional(),
   clientCreatedAt: z.iso.datetime().optional(),
+  clientWasOffline: z.boolean().optional(),
   attentionId: id.optional(),
   tableId: id.optional(),
+  expectedAttentionId: id.nullable().optional(),
   lines: z
     .array(
       z.object({
@@ -47,11 +51,28 @@ const orderSchema = z.object({
 });
 
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const localAddress = (address: string): boolean => {
+  const ip = address.startsWith('::ffff:') ? address.slice(7) : address;
+  if (ip === '::1') return true;
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  return parts[0] === 127 || parts[0] === 10 || (parts[0] === 192 && parts[1] === 168) || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31);
+};
 
-export type ServerOptions = { backupDir?: string; logger?: boolean; development?: boolean };
+export type ServerOptions = { backupDir?: string; logger?: boolean; development?: boolean; https?: { key: Buffer; cert: Buffer }; mobileOnly?: boolean; mobileFingerprint?: string; mobilePort?: number };
 
 export function createServer(db: Db, options: ServerOptions = {}): FastifyInstance {
-  const app = Fastify({ logger: options.logger ?? false });
+  const app: FastifyInstance = options.https
+    ? Fastify({ logger: options.logger ?? false, https: options.https }) as unknown as FastifyInstance
+    : Fastify({ logger: options.logger ?? false });
+
+  if (options.mobileOnly) app.addHook('onRequest', async (request) => {
+    if (!localAddress(request.socket.remoteAddress ?? '')) throw new DomainError('FORBIDDEN', 'Solo se permite la red local', 403);
+    const path = request.url.split('?')[0];
+    const allowed = (request.method === 'GET' && ['/api/health', '/api/mobile/cashiers', '/api/me', '/api/catalog', '/api/tables'].includes(path)) ||
+      (request.method === 'POST' && ['/api/mobile/pair', '/api/orders'].includes(path));
+    if (!allowed) throw new DomainError('FORBIDDEN', 'Ruta no disponible para teléfonos', 403);
+  });
 
   // Interfaz de caja. Sin scripts externos ni en línea: un texto escrito por un mesero nunca se ejecuta.
   app.register(fastifyStatic, {
@@ -97,7 +118,12 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
   const authed =
     (handler: (actor: Actor, request: FastifyRequest) => unknown) =>
     async (request: FastifyRequest) => {
-      const result = handler(auth.authenticate(db, bearer(request)), request);
+      const header = request.headers.authorization;
+      if (header?.startsWith('Device ') && request.protocol !== 'https' && !LOOPBACK.has(request.socket.remoteAddress ?? '')) {
+        throw new DomainError('SECURE_CONNECTION_REQUIRED', 'El teléfono requiere una conexión segura', 403);
+      }
+      const actor = header?.startsWith('Device ') ? auth.authenticateWaiterDevice(db, header.slice(7)) : auth.authenticate(db, bearer(request));
+      const result = handler(actor, request);
       return result ?? { ok: true };
     };
 
@@ -107,6 +133,22 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
     actor.deviceId === auth.LOCAL_DEVICE_ID && ['cashier', 'admin'].includes(actor.role);
 
   app.get('/api/health', async () => ({ ok: true }));
+
+  // Nunca aceptar el PIN o el secreto inicial por HTTP desde otro equipo.
+  const requireSecurePairing = (request: FastifyRequest) => {
+    if (request.protocol !== 'https' && !LOOPBACK.has(request.socket.remoteAddress ?? '')) {
+      throw new DomainError('SECURE_CONNECTION_REQUIRED', 'La vinculación requiere una conexión segura', 403);
+    }
+  };
+  app.get('/api/mobile/cashiers', async (request) => {
+    requireSecurePairing(request);
+    return auth.listLoginUsers(db, auth.LOCAL_DEVICE_ID);
+  });
+  app.post('/api/mobile/pair', async (request) => {
+    requireSecurePairing(request);
+    const body = z.object({ cashierId: id, pin: z.string().regex(/^\d{4,8}$/), name: text(100) }).parse(request.body);
+    return auth.pairWaiterDevice(db, body.cashierId, body.pin, body.name);
+  });
 
   // Ingreso
   app.get('/api/users/login-list', async (request) => {
@@ -127,6 +169,16 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
     permissions: auth.permissionsOf(db, actor.role),
     development: developmentFor(actor, request),
   })));
+  app.get('/api/mobile/config', authed((actor, request) => {
+    auth.assertCan(db, actor, 'device.authorize');
+    if (!LOOPBACK.has(request.socket.remoteAddress ?? '')) throw new DomainError('FORBIDDEN', 'Disponible solo en caja', 403);
+    const addresses = Object.values(networkInterfaces()).flatMap((entries) => entries ?? [])
+      .filter((entry) => entry.family === 'IPv4' && !entry.internal && localAddress(entry.address)).map((entry) => entry.address);
+    const fingerprint = options.mobileFingerprint ?? null;
+    const port = options.mobilePort ?? 3443;
+    const qrCodes = fingerprint ? addresses.map((host) => mobileQr(host, port, fingerprint)) : [];
+    return { fingerprint, port, addresses, qrCodes };
+  }));
   if (options.development) {
     app.post('/api/dev/clear-all', authed((actor, request) => {
       if (!developmentFor(actor, request)) throw new DomainError('FORBIDDEN', 'Esta acción es solo para el puesto local de desarrollo', 403);
@@ -153,9 +205,10 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
     return auth.updateUser(db, actor, paramId(request), body);
   }));
   app.get('/api/devices', authed((actor) => auth.listDevices(db, actor)));
-  app.post('/api/devices', authed((actor, request) =>
-    auth.authorizeDevice(db, actor, z.object({ name: text(100) }).parse(request.body).name),
-  ));
+  app.post('/api/devices', authed((actor, request) => {
+    const body = z.object({ name: text(100), waiterUserId: id.optional() }).parse(request.body);
+    return auth.authorizeDevice(db, actor, body.name, body.waiterUserId);
+  }));
   app.post('/api/devices/:id/revoke', authed((actor, request) => auth.revokeDevice(db, actor, paramId(request))));
 
   // Catálogo y mesas
@@ -212,7 +265,10 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
   app.post('/api/attentions/:id/cancel', authed((actor, request) =>
     attentions.cancelAttention(db, actor, paramId(request), z.object({ reason }).parse(request.body).reason),
   ));
-  app.post('/api/attentions/:id/bill', authed((actor, request) => printing.requestBill(db, actor, paramId(request))));
+  app.post('/api/attentions/:id/bill', authed((actor, request) => {
+    const body = z.object({ itemIds: z.array(id).min(1).optional() }).parse(request.body ?? {});
+    return printing.requestBill(db, actor, paramId(request), body.itemIds);
+  }));
   app.get('/api/attentions/:id/equal-parts', authed((_actor, request) => {
     const { parts } = z.object({ parts: z.coerce.number().int().min(1).max(50) }).parse(request.query);
     return { parts: payments.equalParts(db, paramId(request), parts) };

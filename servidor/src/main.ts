@@ -5,6 +5,7 @@ import { createServer } from './http/server.ts';
 import { bootstrapAdmin } from './services/auth.ts';
 import { createBackup } from './services/backup.ts';
 import { createPrinterDrivers } from './printers/config.ts';
+import { mobileTls } from './mobile-tls.ts';
 import {
   processPrintQueue,
   recoverInterruptedJobs,
@@ -51,5 +52,9 @@ const backup = (): void => {
 backup();
 setInterval(backup, DAY_MS);
 
-const app = createServer(db, { backupDir: BACKUP_DIR, logger: true, development: process.env.NODE_ENV === 'development' });
+const tls = await mobileTls(DATA_DIR);
+const mobilePort = Number(process.env.MOBILE_PORT ?? 3443);
+const mobile = createServer(db, { https: tls, mobileOnly: true, logger: true });
+await mobile.listen({ port: mobilePort, host: process.env.MOBILE_HOST ?? '0.0.0.0' });
+const app = createServer(db, { backupDir: BACKUP_DIR, logger: true, development: process.env.NODE_ENV === 'development', mobileFingerprint: tls.fingerprint, mobilePort });
 await app.listen({ port: PORT, host: HOST });

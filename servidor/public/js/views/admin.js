@@ -137,13 +137,17 @@ async function setUserActive(user, active) {
   }
 }
 
-function deviceDialog() {
+function deviceDialog(users) {
   return formDialog({
     title: 'Autorizar teléfono',
-    fields: [{ name: 'name', label: 'Nombre del teléfono', required: true, maxlength: 100 }],
+    fields: [
+      { name: 'name', label: 'Nombre del teléfono', required: true, maxlength: 100 },
+      { name: 'waiterUserId', label: 'Mesero asignado (opcional)', type: 'select', numeric: true,
+        options: [{ value: '', label: 'Sin asignar' }, ...users.filter((user) => user.active && user.role === 'waiter').map((user) => ({ value: user.id, label: user.name }))] },
+    ],
     submit: 'Autorizar',
-    onSubmit: async ({ name }) => {
-      const { token } = await api.post('/devices', { name });
+    onSubmit: async ({ name, waiterUserId }) => {
+      const { token } = await api.post('/devices', { name, ...(waiterUserId ? { waiterUserId } : {}) });
       refresh();
       setTimeout(() => {
         infoDialog(
@@ -168,6 +172,31 @@ async function revokeDevice(device) {
   } catch (error) {
     toast(error.message, 'error');
   }
+}
+
+export async function mobileConnectionDialog() {
+  try {
+    const config = await api.get('/mobile/config');
+    const codes = config.qrCodes.map((code) => {
+      const quiet = 4;
+      const scale = 3;
+      const canvas = h('canvas', { width: (code.size + quiet * 2) * scale, height: (code.size + quiet * 2) * scale, 'aria-label': `Código QR para ${code.host}`, style: 'max-width:100%;height:auto' });
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#000';
+      for (let y = 0; y < code.size; y++) for (let x = 0; x < code.size; x++) {
+        if (code.bits[y * code.size + x] === '1') ctx.fillRect((x + quiet) * scale, (y + quiet) * scale, scale, scale);
+      }
+      return h('div', { class: 'stack' }, h('strong', {}, `Red: ${code.host}`), canvas);
+    });
+    infoDialog('Conectar teléfonos', h('div', { class: 'stack' },
+      h('p', {}, 'En la aplicación del mesero, toca «Escanear QR» y apunta a este código.'),
+      codes.length ? codes : h('p', { class: 'warn-text' }, 'No se detectó una dirección de red local o falta el certificado.'),
+      codes.length > 1 && h('p', { class: 'muted small' }, 'Si aparece más de una red, usa la que comparte el teléfono.'),
+      h('details', {}, h('summary', {}, 'Ver datos para conexión manual'),
+        h('p', {}, `Dirección: ${config.addresses.join(' / ') || 'No detectada'} · Puerto: ${config.port}`),
+        h('pre', { class: 'ticket-text' }, config.fingerprint ?? 'No disponible'))));
+  } catch (error) { toast(error.message, 'error'); }
 }
 
 export async function peopleView() {
@@ -221,7 +250,8 @@ export async function peopleView() {
           { class: 'row', style: 'margin-bottom:10px' },
           h('h2', {}, 'Teléfonos autorizados'),
           h('span', { class: 'spacer' }),
-          h('button', { onclick: deviceDialog }, 'Autorizar teléfono'),
+          h('button', { onclick: mobileConnectionDialog }, 'Datos para conectar teléfono'),
+          h('button', { onclick: () => deviceDialog(users) }, 'Autorizar teléfono'),
         ),
         devices.length === 0
           ? h('p', { class: 'empty' }, 'Todavía no hay teléfonos autorizados.')

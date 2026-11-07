@@ -29,6 +29,12 @@ function unitCost(db: Db, item: any): number {
   return (item.price ?? 0) + item.surcharge + extras;
 }
 
+export function assertSelectionIsUnambiguous(db: Db, attentionId: number): void {
+  const unassigned = db.get(`SELECT COUNT(*) AS n FROM payments p WHERE p.attention_id = ? AND p.applied_amount > 0
+    AND NOT EXISTS (SELECT 1 FROM payment_items pi WHERE pi.payment_id = p.id)`, attentionId).n;
+  if (unassigned) throw new DomainError('UNASSIGNED_PAYMENT', 'Hay pagos anteriores sin productos asignados; no se puede determinar qué consumos están pagados.', 409);
+}
+
 function paidAmount(input: PaymentInput): number {
   if (input.method === 'cash') {
     if (input.cashTendered === undefined) throw invalid('CASH_REQUIRED', 'Indica cuánto efectivo entregó el cliente');
@@ -67,6 +73,7 @@ export function registerPayment(db: Db, actor: Actor, input: PaymentInput) {
     if (input.itemIds && input.targetAmount !== undefined) {
       throw invalid('INVALID_PAYMENT', 'Indica las unidades o el importe de la parte, no ambos');
     }
+    if (input.itemIds) assertSelectionIsUnambiguous(db, input.attentionId);
 
     const selected = (input.itemIds ?? []).map((itemId) => {
       const item = db.get('SELECT * FROM order_items WHERE id = ?', itemId);

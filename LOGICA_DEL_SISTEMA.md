@@ -214,6 +214,8 @@ Una atención cerrada puede recibir una corrección posterior mediante una opera
 
 La comanda debe identificar la atención o mesa y mostrar cantidades, alimentos, entradas, acompañamientos, destino, observaciones y añadidos. Los platos fuera del menú deben aparecer con el nombre escrito por el mesero.
 
+La comanda lleva el título «COMANDA DE COCINA». Si todo corresponde a una mesa o a un pedido para llevar, identifica ese destino una sola vez. Si se mezclan destinos, agrupa primero los platos de mesa y después los platos para llevar, identificando la mesa de origen. Las entradas iguales se suman por grupo; las observaciones y añadidos permanecen junto al plato correspondiente.
+
 Las bebidas no se envían a cocina.
 
 Los pedidos adicionales generan comandas nuevas con sus propios productos. Una anulación de algo ya enviado necesita un aviso identificable a cocina.
@@ -273,6 +275,8 @@ Modalidades admitidas:
 - Combinación de efectivo, tarjeta y transferencia.
 
 No se puede cobrar dos veces el mismo saldo. Al dividir en partes iguales, el sobrante del redondeo se asigna a la última parte.
+
+Al imprimir una cuenta, caja puede elegir impresión normal o pago por separado. En el segundo caso selecciona las unidades de una persona, imprime su cuenta y registra el cobro. Una impresión por sí sola no significa que se haya pagado; al confirmar el pago se bloquean esas unidades y se vuelve a la selección para la siguiente persona. Si existen pagos anteriores sin asignar a productos, se impide la selección porque no se puede determinar qué unidades ya se pagaron.
 
 ## 10. Pagos
 
@@ -353,7 +357,9 @@ La entrega de propinas desde caja debe reflejarse en la conciliación de efectiv
 
 Los permisos deben ser configurables por acción. Inicialmente se contemplan mesero, cajero y administrador o gerente. Las demás facultades del administrador o gerente quedan pendientes, salvo la revisión de pendientes al cierre (sección 14).
 
-Cada usuario se identifica con un PIN personal. El perfil de mesero no ingresa en el PC: se usa en la aplicación del teléfono y para el reparto de propinas. Valor inicial: cada teléfono se autoriza una vez desde caja.
+El cajero y el administrador usan su PIN para ingresar a caja. La primera vez que se configura un teléfono, el cajero o administrador lo autoriza con su PIN y se asigna una identidad única, por ejemplo «Mesero 1». Después la app no vuelve a pedir PIN: los pedidos se atribuyen a la identidad asignada al dispositivo. Caja puede desautorizarlo. El perfil de mesero también se usa para el reparto de propinas.
+
+La app obtiene la dirección y huella de la central mediante un QR mostrado en caja, con entrada manual como alternativa. La comunicación del teléfono usa Wi-Fi local y HTTPS; no necesita datos móviles ni acceso a internet. El PIN y la credencial no van dentro del QR. El teléfono conserva su credencial cifrada y verifica la identidad de la central al conectarse.
 
 | Acción | Mesero | Cajero |
 | --- | --- | --- |
@@ -410,6 +416,8 @@ Hay un turno diario y un cajero inicialmente. El cajero puede consultar el repor
 ### Caja física
 
 El efectivo esperado se deriva del fondo inicial y las entradas efectivas, menos salidas efectivas: devoluciones, gastos, retiros y propinas entregadas, entre otras operaciones autorizadas. Cada operación se contabiliza una sola vez.
+
+Caja puede registrar un aporte posterior mediante «Agregar dinero a caja», indicando monto y motivo. Se suma al efectivo esperado como entrada, no como venta; queda detallado en el reporte.
 
 El cajero ingresa el efectivo contado y se muestra la diferencia con lo esperado. Los pagos con tarjeta y transferencia se presentan como importes registrados para revisión manual externa.
 
@@ -513,7 +521,7 @@ No se ha elegido proveedor de nube ni método de distribución de la APK.
 Estos escenarios sirven para revisar la lógica antes de desarrollar:
 
 1. Dos carnes al jugo, una con arroz y otra con puré: cocina recibe cada preparación correctamente y la cuenta suma ambas.
-2. Colación con entrada Chilena: cocina recibe la entrada asociada a esa colación.
+2. Colación con entrada Chilena: cocina recibe la entrada dentro del grupo de mesa o para llevar correspondiente.
 3. Plato en mesa con arroz y papas fritas: no recibe el recargo de $500.
 4. Plato para llevar con dos acompañamientos: recibe un recargo de $500 por unidad aplicable.
 5. Tres colaciones, una con huevo: el añadido se cobra únicamente a una unidad.
@@ -540,7 +548,7 @@ Estos escenarios sirven para revisar la lógica antes de desarrollar:
 
 ### Por resolver antes de programar esas partes
 
-1. Modelos exactos de las impresoras y prueba real de la conexión Bluetooth hasta la cocina.
+1. Configuración y prueba de la impresora independiente de cocina, incluida su conexión Bluetooth. La POS80 USB ya se usa para pruebas de cocina, caja y barman.
 
 ### Pueden resolverse durante el desarrollo
 
@@ -556,4 +564,6 @@ Estos escenarios sirven para revisar la lógica antes de desarrollar:
 
 ## 20. Límites actuales
 
-El servidor con sus reglas de negocio y la interfaz de caja están en la carpeta `servidor/`. Faltan la aplicación Android y la conexión con las impresoras reales. No se incluye todavía integración bancaria, terminal de tarjetas, emisión tributaria, inventario, compras, recetas ni contabilidad formal. Esas funcionalidades requerirían alcance y reglas adicionales.
+El servidor y la interfaz de caja están en `servidor/`; una primera APK de meseros está en `android/` y ya se probó con un teléfono real. La POS80 USB está integrada; la impresora independiente de cocina y los respaldos en nube siguen pendientes. Android aún difiere de caja en presentación: selecciona automáticamente la primera entrada de una colación, no muestra precios o recargos antes de enviar, no permite editar una línea agregada y no muestra el detalle completo de una atención existente. Estas diferencias quedan pendientes de revisión, no son nuevas reglas aprobadas.
+
+No se incluye integración bancaria, terminal de tarjetas, emisión tributaria, inventario, compras, recetas ni contabilidad formal. Esas funcionalidades requerirían alcance y reglas adicionales.

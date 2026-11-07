@@ -1,5 +1,6 @@
 import { api, asManager, can } from '../api.js';
 import { dateTime, formDialog, h, METHODS, moneyInput, pesos, toast } from '../dom.js';
+import { mobileConnectionDialog } from './admin.js';
 
 const refresh = () => window.dispatchEvent(new Event('caja:refresh'));
 
@@ -62,6 +63,16 @@ export function reportNode(report) {
             drawer.counted !== undefined && row('Diferencia', drawer.difference, { strong: true }),
           ),
         ),
+      ),
+    ),
+    drawer.movements?.length > 0 && h(
+      'section', { class: 'panel' },
+      h('h2', {}, 'Movimientos de efectivo'),
+      h('table', {},
+        h('thead', {}, h('tr', {}, h('th', {}, 'Hora'), h('th', {}, 'Concepto'), h('th', {}, 'Detalle'), h('th', { class: 'num' }, 'Importe'))),
+        h('tbody', {}, drawer.movements.map((movement) => h('tr', {},
+          h('td', {}, dateTime(movement.created_at)), h('td', {}, movement.kind), h('td', {}, movement.reason),
+          h('td', { class: 'num' }, `${movement.direction === 'in' ? '+' : '−'}${pesos(movement.amount)}`)))),
       ),
     ),
     h(
@@ -131,6 +142,41 @@ export function reportNode(report) {
         report.exceptions.reviews.map((review) => h('p', { class: 'muted small', style: 'padding-top:6px' }, `Revisado ${dateTime(review.created_at)}: ${review.reason}`)),
       ),
   );
+}
+
+function addCashDialog() {
+  return formDialog({
+    title: 'Agregar dinero a caja',
+    intro: h('p', { class: 'muted small' }, 'Registra el efectivo agregado a la caja. Se sumará al efectivo esperado del día.'),
+    submit: 'Agregar dinero',
+    fields: [
+      { name: 'amount', label: 'Monto agregado', type: 'money', required: true },
+      { name: 'reason', label: 'Motivo o procedencia', required: true, suggestions: ['Aporte para sencillo', 'Aporte del dueño'], maxlength: 500 },
+    ],
+    onSubmit: async (values) => {
+      await api.post('/cash-movements', { direction: 'in', kind: 'Aporte a caja', ...values });
+      toast('Dinero agregado a caja');
+      refresh();
+    },
+  });
+}
+
+function revokePhone(device) {
+  return formDialog({
+    title: `Desautorizar ${device.name}`,
+    intro: h('p', {}, 'El teléfono dejará de enviar pedidos. Sus pedidos ya recibidos se conservan.'),
+    danger: true,
+    submit: 'Desautorizar',
+    onSubmit: async () => { await api.post(`/devices/${device.id}/revoke`); toast('Teléfono desautorizado'); refresh(); },
+  });
+}
+
+function phonesPanel(devices) {
+  const active = devices.filter((device) => !device.revoked_at);
+  return h('section', { class: 'panel stack' }, h('h2', {}, 'Teléfonos autorizados'),
+    active.length === 0 ? h('p', { class: 'muted' }, 'No hay teléfonos autorizados.')
+      : active.map((device) => h('div', { class: 'split-line' },
+        h('span', {}, device.name), h('button', { class: 'compact', onclick: () => revokePhone(device) }, 'Desautorizar'))));
 }
 
 function movementDialog() {
@@ -320,14 +366,16 @@ export async function dayView() {
     };
   }
 
-  const [{ day }, days] = await Promise.all([api.get('/day/current'), api.get('/days')]);
+  const [{ day }, days, devices] = await Promise.all([api.get('/day/current'), api.get('/days'), can('device.authorize') ? api.get('/devices') : []]);
   if (!day) {
     return {
       node: h(
         'div',
         { class: 'stack' },
-        h('div', { class: 'page-head', style: 'margin-bottom:0' }, h('h1', {}, 'Caja y cierre')),
+        h('div', { class: 'page-head', style: 'margin-bottom:0' }, h('h1', {}, 'Caja y cierre'),
+          h('span', { class: 'spacer' }), can('device.authorize') && h('button', { onclick: mobileConnectionDialog }, 'Conectar teléfono')),
         can('day.open') ? openDayPanel() : h('div', { class: 'notice' }, 'La caja está cerrada.'),
+        can('device.authorize') && phonesPanel(devices),
         historyPanel(days),
       ),
       live: false,
@@ -349,6 +397,8 @@ export async function dayView() {
         h('h1', {}, 'Caja y cierre'),
         h('span', { class: 'muted small' }, `Abierta ${dateTime(day.opened_at)}`),
         h('span', { class: 'spacer' }),
+        can('device.authorize') && h('button', { onclick: mobileConnectionDialog }, 'Conectar teléfono'),
+        can('cash.movement') && h('button', { onclick: addCashDialog }, 'Agregar dinero a caja'),
         can('cash.movement') && h('button', { onclick: movementDialog }, 'Movimiento de efectivo'),
       ),
       h(
@@ -409,6 +459,7 @@ export async function dayView() {
               ),
             ),
         ),
+      can('device.authorize') && phonesPanel(devices),
       reportNode({ ...report, exceptions: { pending: [], reviews: [] } }),
       historyPanel(days),
     ),

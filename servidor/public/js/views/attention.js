@@ -91,10 +91,10 @@ function extraDialog(item) {
  * Cobro. El cliente puede pagar el total sin propina, con propina o un punto medio:
  * lo que excede la parte cobrada es propina y lo que falta queda como saldo.
  */
-function paymentDialog(attention) {
+function paymentDialog(attention, selectedItems = null) {
   const { account } = attention;
   const payable = attention.items.filter((item) => item.status === 'active' && !item.paid_by_selection);
-  const state = { method: 'cash', mode: 'all', parts: 2, partAmount: null, selected: new Set() };
+  const state = { method: 'cash', mode: selectedItems ? 'units' : 'all', parts: 2, partAmount: null, selected: new Set(selectedItems ?? []) };
 
   return openDialog((close) => {
     const error = h('p', { class: 'dialog-error', role: 'alert' });
@@ -237,7 +237,7 @@ function paymentDialog(attention) {
           'div',
           { class: 'field' },
           h('span', { class: 'field-label' }, 'Qué se cobra'),
-          h('div', { class: 'chips' }, modeChip('all', 'Todo el saldo'), modeChip('parts', 'Partes iguales'), modeChip('units', 'Por productos'), modeChip('custom', 'Otro importe')),
+          selectedItems ? h('p', { class: 'muted small' }, 'Productos de la cuenta por separado') : h('div', { class: 'chips' }, modeChip('all', 'Todo el saldo'), modeChip('parts', 'Partes iguales'), modeChip('units', 'Por productos'), modeChip('custom', 'Otro importe')),
         ),
         state.mode === 'parts' &&
           h(
@@ -259,6 +259,7 @@ function paymentDialog(attention) {
                 h('input', {
                   type: 'checkbox',
                   checked: state.selected.has(item.id),
+                  disabled: Boolean(selectedItems),
                   onchange: (event) => {
                     if (event.target.checked) state.selected.add(item.id);
                     else state.selected.delete(item.id);
@@ -428,12 +429,50 @@ async function moveDialog(attention) {
 }
 
 async function printBill(attention) {
-  try {
-    const bill = await api.post(`/attentions/${attention.id}/bill`);
-    refresh();
-    infoDialog('Cuenta enviada a la impresora', h('pre', { class: 'ticket-text' }, bill.payload));
-  } catch (error) {
-    toast(error.message, 'error');
+  const choice = await openDialog((close) => [
+    h('h2', {}, 'Imprimir cuenta'),
+    h('div', { class: 'stack' },
+      h('button', { onclick: () => close('normal') }, 'Impresión normal'),
+      h('button', { onclick: () => close('separate') }, 'Impresión pago por separado')),
+    h('div', { class: 'dialog-actions' }, h('button', { onclick: () => close() }, 'Cancelar')),
+  ]);
+  if (!choice) return;
+  if (choice === 'normal') {
+    try {
+      const bill = await api.post(`/attentions/${attention.id}/bill`);
+      refresh();
+      await infoDialog('Cuenta enviada a la impresora', h('pre', { class: 'ticket-text' }, bill.payload));
+    } catch (error) { toast(error.message, 'error'); }
+    return;
+  }
+  while (true) {
+    const selected = new Set();
+    const items = attention.items.filter((item) => item.status === 'active');
+    const ids = await openDialog((close) => {
+    const total = h('p', { class: 'strong' }, 'Seleccionado: $0');
+    const next = h('button', { class: 'primary', disabled: true, onclick: () => close([...selected]) }, 'Imprimir esta cuenta');
+    return [h('h2', {}, '¿Qué va a pagar esta persona?'),
+      h('p', { class: 'muted' }, 'Selecciona sus productos. Los ya pagados están bloqueados.'),
+      h('div', { class: 'stack' }, items.map((item) => h('label', { class: 'check' },
+        h('input', { type: 'checkbox', disabled: item.paid_by_selection, onchange: (event) => {
+          if (event.target.checked) selected.add(item.id); else selected.delete(item.id);
+          total.textContent = `Seleccionado: ${pesos(items.filter((entry) => selected.has(entry.id)).reduce((sum, entry) => sum + entry.unit_total, 0))}`;
+          next.disabled = selected.size === 0;
+        } }), h('span', {}, `${item.name}${item.paid_by_selection ? ' — Pagado' : ''}`),
+        h('span', { class: 'spacer' }), h('span', { class: 'num' }, pesos(item.unit_total))))),
+      total, h('div', { class: 'dialog-actions' }, h('button', { onclick: () => close() }, 'Cancelar'), next)];
+    }, { wide: true });
+    if (!ids) return;
+    try {
+      const bill = await api.post(`/attentions/${attention.id}/bill`, { itemIds: ids });
+      await infoDialog('Cuenta enviada a la impresora', h('pre', { class: 'ticket-text' }, bill.payload));
+      if (!can('payment.register')) { refresh(); return; }
+      const payment = await paymentDialog(attention, ids);
+      refresh();
+      if (!payment) return;
+      attention = await api.get(`/attentions/${attention.id}`);
+      if (attention.account.balance <= 0 || !attention.items.some((item) => item.status === 'active' && !item.paid_by_selection)) return;
+    } catch (error) { toast(error.message, 'error'); return; }
   }
 }
 
@@ -542,7 +581,7 @@ export async function attentionView(id) {
     h(
       'div',
       { class: 'action-list' },
-      active && can('order.submit') && h('button', { onclick: () => (location.hash = `#/pedido/atencion/${attention.id}`) }, 'Agregar pedido'),
+      active && can('order.submit') && h('button', { onclick: () => (location.hash = `#/pedido/atencion/${attention.id}`) }, 'Agregar Comida o Bebestible'),
       active && can('attention.bill') && h('button', { disabled: account.pendingPrices > 0, onclick: () => printBill(attention) }, attention.status === 'bill_requested' ? 'Imprimir cuenta de nuevo' : 'Imprimir cuenta'),
       can('payment.register') && (active || attention.settlement_pending === 1) && h('button', { class: 'primary', disabled: !canCharge, onclick: () => paymentDialog(attention) }, 'Cobrar'),
       can('refund.register') && account.availableForRefund > 0 && h('button', { class: 'primary', onclick: () => refundDialog(attention) }, `Devolver ${pesos(account.availableForRefund)}`),

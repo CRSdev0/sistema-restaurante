@@ -138,7 +138,39 @@ export function updateUser(db: Db, actor: Actor, userId: number, changes: { acti
 
 export function listDevices(db: Db, actor: Actor) {
   assertCan(db, actor, 'device.authorize');
-  return db.all('SELECT id, name, authorized_at, revoked_at FROM devices WHERE id <> ? ORDER BY id', LOCAL_DEVICE_ID);
+  return db.all('SELECT id, name, authorized_at, revoked_at, waiter_user_id FROM devices WHERE id <> ? ORDER BY id', LOCAL_DEVICE_ID);
+}
+
+/** Un teléfono solo actúa como el mesero al que fue asignado por caja. */
+export function authenticateWaiterDevice(db: Db, token: string): Actor {
+  const row = db.get(`SELECT u.id, u.name, u.role, d.id AS device_id FROM devices d
+    JOIN users u ON u.id = d.waiter_user_id
+    WHERE d.token_hash = ? AND d.id <> ? AND d.revoked_at IS NULL AND u.active = 1 AND u.role = 'waiter'`, sha256(token), LOCAL_DEVICE_ID);
+  if (!row) throw new DomainError('DEVICE_NOT_AUTHORIZED', 'El teléfono no está autorizado o su mesero está inactivo', 401);
+  return { userId: row.id, name: row.name, role: 'waiter', deviceId: row.device_id };
+}
+
+/** El PIN del cajero autoriza una identidad exclusiva de teléfono, sin sesión privilegiada en Android. */
+export function pairWaiterDevice(db: Db, cashierId: number, pin: string, name: string) {
+  const user = db.get("SELECT role FROM users WHERE id = ? AND active = 1", cashierId);
+  if (!user || !['cashier', 'admin'].includes(user.role)) throw new DomainError('INVALID_CREDENTIALS', 'Usuario o PIN incorrecto', 401);
+  const session = login(db, cashierId, pin, LOCAL_DEVICE_ID);
+  try {
+    return db.tx(() => {
+      const existing = db.get("SELECT id, name, active FROM users WHERE role = 'waiter' AND name = ? COLLATE NOCASE", name);
+      if (existing && !existing.active) throw invalid('INACTIVE_WAITER', 'Ese mesero está inactivo');
+      if (existing && db.get('SELECT 1 FROM devices WHERE waiter_user_id = ? AND revoked_at IS NULL', existing.id)) {
+        throw new DomainError('WAITER_ALREADY_ASSIGNED', 'Ese mesero ya tiene un teléfono autorizado', 409);
+      }
+      const waiterId = existing?.id ?? insertUser(db, name, 'waiter', null);
+      const waiterName = existing?.name ?? name;
+      if (!existing) audit(db, session.actor, 'user.created', { entity: 'user', entityId: waiterId, after: { name, role: 'waiter' } });
+      const device = authorizeDevice(db, session.actor, waiterName, waiterId);
+      return { ...device, waiter: { id: waiterId, name: waiterName } };
+    });
+  } finally {
+    logout(db, session.token);
+  }
 }
 
 /** En el PC solo trabajan cajero y administrador; los meseros ingresan desde la app del teléfono. */
@@ -217,18 +249,25 @@ export function authenticate(db: Db, token: string): Actor {
 }
 
 /** Autoriza un teléfono una vez; el token solo se entrega en este momento. */
-export function authorizeDevice(db: Db, actor: Actor, name: string): { id: number; token: string } {
+export function authorizeDevice(db: Db, actor: Actor, name: string, waiterUserId?: number): { id: number; token: string } {
   assertCan(db, actor, 'device.authorize');
   const token = randomBytes(32).toString('hex');
   return db.tx(() => {
+    if (waiterUserId !== undefined && !db.get("SELECT 1 FROM users WHERE id = ? AND active = 1 AND role = 'waiter'", waiterUserId)) {
+      throw invalid('INVALID_WAITER', 'Selecciona un mesero activo');
+    }
+    if (waiterUserId !== undefined && db.get('SELECT 1 FROM devices WHERE waiter_user_id = ? AND revoked_at IS NULL', waiterUserId)) {
+      throw new DomainError('WAITER_ALREADY_ASSIGNED', 'Ese mesero ya tiene un teléfono autorizado', 409);
+    }
     const id = db.run(
-      'INSERT INTO devices (name, token_hash, authorized_by, authorized_at) VALUES (?, ?, ?, ?)',
+      'INSERT INTO devices (name, token_hash, authorized_by, authorized_at, waiter_user_id) VALUES (?, ?, ?, ?, ?)',
       name,
       sha256(token),
       actor.userId,
       nowIso(),
+      waiterUserId ?? null,
     );
-    audit(db, actor, 'device.authorized', { entity: 'device', entityId: id, after: { name } });
+    audit(db, actor, 'device.authorized', { entity: 'device', entityId: id, after: { name, waiterUserId } });
     return { id, token };
   });
 }

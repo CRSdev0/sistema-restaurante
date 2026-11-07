@@ -24,6 +24,40 @@ const received = (result: ReturnType<typeof submitOrder>) => {
 
 const jobsOf = (db: any, destination: string) => db.all('SELECT * FROM print_jobs WHERE destination = ? ORDER BY id', destination);
 
+test('Teléfono con mesa vista libre solicita revisión si la mesa cambió', () => {
+  const { db, waiter, waiter2, products } = setup();
+  received(submitOrder(db, waiter, { tableId: 1, lines: [{ productId: products.carne, quantity: 1, destination: 'dine_in' }] }));
+  const pending = submitOrder(db, waiter2, { clientRequestId: 'mesa-vista-libre', tableId: 1, expectedAttentionId: null,
+    lines: [{ productId: products.carne, quantity: 1, destination: 'dine_in' }] });
+  assert.equal(pending.status, 'conflict');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM orders').n, 1);
+  db.close();
+});
+
+test('Pedido offline reintentado pronto detecta una posible carga manual', () => {
+  const { db, cashier, waiter, products } = setup();
+  const attentionId = openAttention(db, cashier, { kind: 'dine_in', tableIds: [1] }).id;
+  const created = new Date(Date.now() - 1000).toISOString();
+  const lines = [{ productId: products.carne, quantity: 1, destination: 'dine_in' as const }];
+  received(submitOrder(db, cashier, { attentionId, lines }));
+  const result = submitOrder(db, waiter, { clientRequestId: 'offline-corto', clientCreatedAt: created, clientWasOffline: true, attentionId, lines });
+  assert.equal(result.status, 'conflict');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM orders').n, 1);
+  db.close();
+});
+
+test('Pedido dirigido a una atención unida queda pendiente para revisión', () => {
+  const { db, cashier, waiter, products } = setup();
+  const first = openAttention(db, cashier, { kind: 'dine_in', tableIds: [1] }).id;
+  const second = openAttention(db, cashier, { kind: 'dine_in', tableIds: [2] }).id;
+  mergeAttentions(db, cashier, first, second);
+  const result = submitOrder(db, waiter, { clientRequestId: 'atencion-unida', attentionId: second,
+    lines: [{ productId: products.carne, quantity: 1, destination: 'dine_in' }] });
+  assert.equal(result.status, 'conflict');
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM orders').n, 0);
+  db.close();
+});
+
 test('1. Dos carnes con distinto acompañamiento: cocina recibe cada preparación y la cuenta suma ambas', () => {
   const { db, waiter, products } = setup();
   const { attentionId } = received(
@@ -36,13 +70,30 @@ test('1. Dos carnes con distinto acompañamiento: cocina recibe cada preparació
     }),
   );
   const [ticket] = jobsOf(db, 'kitchen');
-  assert.match(ticket.payload, /Acomp: Arroz/);
-  assert.match(ticket.payload, /Acomp: Puré/);
+  assert.match(ticket.payload, /-> Arroz/);
+  assert.match(ticket.payload, /-> Puré/);
   assert.equal((ticket.payload.match(/1 x Carne al jugo/g) ?? []).length, 2);
   assert.equal(computeAccount(db, attentionId).charges, 16000);
 });
 
-test('2. Colación con entrada Chilena: la entrada llega a cocina asociada a esa colación', () => {
+test('Comanda de cocina: solo platos destinados a cocina y sus observaciones', () => {
+  const { db, waiter, products } = setup();
+  received(submitOrder(db, waiter, {
+    tableId: 1,
+    lines: [
+      { productId: products.carne, quantity: 1, destination: 'dine_in', notes: 'Sin sal' },
+      { productId: products.carne, quantity: 1, destination: 'dine_in', notes: 'Bien cocido' },
+      { productId: products.sour, quantity: 1, destination: 'dine_in' },
+    ],
+  }));
+  const ticket = jobsOf(db, 'kitchen')[0].payload;
+  assert.match(ticket, /^COMANDA DE COCINA\n/);
+  assert.match(ticket, /Carne al jugo[\s\S]*Obs: Sin sal[\s\S]*Carne al jugo[\s\S]*Obs: Bien cocido/);
+  assert.doesNotMatch(ticket, /Pisco sour|Pedido #/);
+  db.close();
+});
+
+test('2. Colación con entrada Chilena: la entrada llega a cocina en el mismo grupo', () => {
   const { db, waiter, products } = setup();
   received(
     submitOrder(db, waiter, {
@@ -50,11 +101,34 @@ test('2. Colación con entrada Chilena: la entrada llega a cocina asociada a esa
       lines: [{ productId: products.colacion, quantity: 1, destination: 'dine_in', starter: 'Ensalada Chilena', sides: ['Arroz'] }],
     }),
   );
-  assert.match(jobsOf(db, 'kitchen')[0].payload, /Colación del día\n\s+Entrada: Ensalada Chilena/);
+  assert.match(jobsOf(db, 'kitchen')[0].payload, /Colación del día[\s\S]*1 x Ensalada Chilena/);
   assert.throws(
     () => submitOrder(db, waiter, { tableId: 2, lines: [{ productId: products.colacion, quantity: 1, destination: 'dine_in' }] }),
     { code: 'STARTER_REQUIRED' },
   );
+});
+
+test('Comanda mixta agrupa mesa y para llevar, y suma entradas por destino', () => {
+  const { db, cashier, products } = setup();
+  received(submitOrder(db, cashier, { tableId: 11, lines: [
+    { productId: products.colacion, quantity: 2, destination: 'dine_in', starter: 'Ensalada Chilena', sides: ['Arroz'], notes: 'Sin sal' },
+    { productId: products.colacion, quantity: 1, destination: 'takeaway', starter: 'Ensalada Mixta', sides: ['Puré'] },
+  ] }));
+  const payload = jobsOf(db, 'kitchen')[0].payload;
+  assert.match(payload, /Mesa 11\n2 x Colación del día -> Arroz\n\s+Obs: Sin sal\n2 x Ensalada Chilena\n\nPara llevar \(Mesa 11\)\n1 x Colación del día -> Puré\n1 x Ensalada Mixta/);
+  db.close();
+});
+
+test('Comanda para llevar identifica al cliente una sola vez', () => {
+  const { db, cashier, products } = setup();
+  const { id } = openAttention(db, cashier, { kind: 'takeaway', label: 'María' });
+  received(submitOrder(db, cashier, { attentionId: id, lines: [
+    { productId: products.carne, quantity: 2, destination: 'takeaway', sides: ['Arroz'] },
+  ] }));
+  const payload = jobsOf(db, 'kitchen')[0].payload;
+  assert.match(payload, /María - Para llevar\n2 x Carne al jugo -> Arroz/);
+  assert.equal((payload.match(/Para llevar/gi) ?? []).length, 1);
+  db.close();
 });
 
 test('3. Plato en mesa con dos acompañamientos: sin recargo', () => {

@@ -7,7 +7,7 @@ export function createPrinterDrivers(dataDir: string, env: NodeJS.ProcessEnv = p
   const driver = (printer: PhysicalPrinter, label: string): PrinterDriver => {
     const prefix = `PRINTER_${printer.toUpperCase()}`;
     const kind = env[`${prefix}_DRIVER`] ?? env.PRINTER_DRIVER;
-    if (kind === 'windows') return windowsPrinter(env[`${prefix}_NAME`] ?? '');
+    if (kind === 'windows') return windowsPrinter(env[`${prefix}_NAME`] ?? '', printer === 'kitchen' ? 2 : 1);
     if (kind === 'file') return { async send(text) {
       appendFileSync(join(dataDir, `impresora-${label}.txt`), `${text}\n\n----------\n\n`);
     } };
