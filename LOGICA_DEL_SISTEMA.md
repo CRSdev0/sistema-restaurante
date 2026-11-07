@@ -564,6 +564,6 @@ Estos escenarios sirven para revisar la lógica antes de desarrollar:
 
 ## 20. Límites actuales
 
-El servidor y la interfaz de caja están en `servidor/`; una primera APK de meseros está en `android/` y ya se probó con un teléfono real. La POS80 USB está integrada; la impresora independiente de cocina y los respaldos en nube siguen pendientes. Android aún difiere de caja en presentación: selecciona automáticamente la primera entrada de una colación, no muestra precios o recargos antes de enviar, no permite editar una línea agregada y no muestra el detalle completo de una atención existente. Estas diferencias quedan pendientes de revisión, no son nuevas reglas aprobadas.
+El servidor y la interfaz de caja están en `servidor/`; una primera APK de meseros está en `android/` y ya se probó con un teléfono real. La POS80 USB está integrada; la impresora independiente de cocina y los respaldos en nube siguen pendientes. Android permite elegir la entrada, muestra precios y recargos estimados y permite editar líneas antes de enviar; todavía no muestra el detalle completo de una atención existente. La central sigue determinando los importes definitivos.
 
 No se incluye integración bancaria, terminal de tarjetas, emisión tributaria, inventario, compras, recetas ni contabilidad formal. Esas funcionalidades requerirían alcance y reglas adicionales.

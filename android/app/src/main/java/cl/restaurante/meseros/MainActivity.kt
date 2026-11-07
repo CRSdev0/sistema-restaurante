@@ -27,6 +27,8 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.text.NumberFormat
+import java.util.Locale
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
@@ -186,7 +188,7 @@ class MainActivity : Activity() {
         val allProducts = (0 until products.length()).map { products.getJSONObject(it) }
         fun choose(title: String, kinds: Set<String>, custom: Boolean = false) {
             val list = allProducts.filter { it.getString("kind") in kinds }
-            val names = list.map { it.getString("name") } + if (custom) listOf("Otro plato") else emptyList()
+            val names = list.map { "${it.getString("name")} · ${if (it.isNull("price")) "Precio pendiente" else pesos(it.getInt("price"))}" } + if (custom) listOf("Otro plato") else emptyList()
             if (names.isEmpty()) { notice("No hay productos disponibles en esta categoría."); return }
             AlertDialog.Builder(this).setTitle(title).setItems(names.toTypedArray()) { _, which ->
                 if (custom && which == list.size) customDish() else product(list[which], catalog)
@@ -198,7 +200,19 @@ class MainActivity : Activity() {
         if (cart.isEmpty()) text("Todavía no hay productos.")
         cart.forEachIndexed { index, line ->
             text("${index + 1}. ${line.optString("displayName")} · ${line.optString("destination").let { if (it == "takeaway") "Para llevar" else "Mesa" }}\n${line.optString("displayDetails")}")
+            button("Editar producto ${index + 1}") {
+                val original = if (line.has("productId")) allProducts.find { it.getInt("id") == line.getInt("productId") }
+                    else JSONObject().put("name", line.getString("customName")).put("kind", "otro").put("sides_changeable", 1)
+                if (original == null) notice("Este producto ya no está en el catálogo; quítalo para continuar.") else product(original, catalog, index)
+            }
             button("Quitar producto ${index + 1}") { cart.removeAt(index); compose() }
+        }
+        if (cart.isNotEmpty()) {
+            val known = cart.sumOf { it.optLong("displaySubtotal", 0) }
+            val pending = cart.any { it.optBoolean("displayPending") }
+            text("${if (pending) "Subtotal conocido" else "Subtotal estimado"}: ${pesos(known)}")
+            if (pending) text("Caja completa los precios de los añadidos y otros platos.", 14f)
+            text("El precio definitivo lo confirma la central al recibir el pedido.", 14f)
         }
         if (cart.isNotEmpty()) button("Guardar y enviar pedido") { saveOrder() }
         button("Volver a mesas") { if (cart.isNotEmpty()) AlertDialog.Builder(this).setMessage("¿Descartar el pedido que estás armando?").setPositiveButton("Descartar") { _, _ -> cart.clear(); tables() }.setNegativeButton("Seguir", null).show() else tables() }
@@ -209,16 +223,22 @@ class MainActivity : Activity() {
             val name = input.text.toString().trim(); if (name.isNotEmpty()) product(JSONObject().put("name", name).put("kind", "otro").put("sides_changeable", 1), JSONObject(store.prefs.getString("catalog", "{}") ?: "{}"))
         }.setNegativeButton("Cancelar", null).show()
     }
-    private fun product(product: JSONObject, catalog: JSONObject) {
+    private fun pesos(amount: Number): String = "$" + NumberFormat.getIntegerInstance(Locale("es", "CL")).format(amount)
+    private fun product(product: JSONObject, catalog: JSONObject, editingIndex: Int? = null) {
         screen = "product"; val name = product.getString("name"); val kind = product.getString("kind")
+        val existing = editingIndex?.let { cart[it] }
         layout(name, "Indica la preparación para este producto.")
-        val quantity = input("Cantidad", "1", true); val destination = spin(listOf("Para la mesa", "Para llevar"))
+        if (product.has("price") && !product.isNull("price")) text("Precio: ${pesos(product.getInt("price"))}", 16f) else text("Precio pendiente en caja", 16f)
+        val quantity = input("Cantidad", existing?.optInt("quantity", 1)?.toString() ?: "1", true); val destination = spin(listOf("Para la mesa", "Para llevar"))
+        if (existing?.optString("destination") == "takeaway") destination.setSelection(1)
         val starters = catalog.optJSONArray("starters") ?: JSONArray()
         val starterNames = (0 until starters.length()).map { starters.getJSONObject(it).getString("name") }
-        val starter = if (kind == "colacion") { text("Entrada"); spin(starterNames.ifEmpty { listOf("Sin entradas disponibles") }) } else null
+        val starter = if (kind == "colacion") { text("Entrada"); spin(listOf("Selecciona una entrada") + starterNames).also { field ->
+            existing?.optString("starter")?.let { previous -> val pos = starterNames.indexOf(previous); if (pos >= 0) field.setSelection(pos + 1) }
+        } } else null
         val food = kind in listOf("colacion", "carta", "otro")
         val fixed = product.optInt("sides_changeable", 1) == 0
-        val defaultSides = product.optJSONArray("default_sides") ?: JSONArray()
+        val defaultSides = existing?.optJSONArray("sides") ?: product.optJSONArray("default_sides") ?: JSONArray()
         val sides = catalog.optJSONArray("sides") ?: JSONArray()
         val boxes = mutableListOf<CheckBox>()
         if (food) {
@@ -229,30 +249,39 @@ class MainActivity : Activity() {
                 root.addView(box); boxes.add(box)
             }
         }
-        val notes = input("Observaciones (opcional)")
+        val notes = input("Observaciones (opcional)", existing?.optString("notes") ?: "")
         notes.filters = arrayOf(InputFilter.LengthFilter(500))
-        val extra = input("Añadidos separados por coma (opcional)")
-        button("Agregar al pedido") {
+        val extrasBefore = existing?.optJSONArray("extras") ?: JSONArray()
+        val extra = input("Añadidos separados por coma (opcional)", (0 until extrasBefore.length()).joinToString(", ") { extrasBefore.getString(it) })
+        val surcharge = catalog.optJSONObject("settings")?.optInt("takeawaySurcharge", 0) ?: 0
+        if (food) text("Para llevar con dos acompañamientos: recargo de ${pesos(surcharge)} por unidad.", 14f)
+        button(if (existing == null) "Agregar al pedido" else "Guardar cambios") {
             val count = quantity.text.toString().toIntOrNull() ?: 0
             val chosen = boxes.filter { it.isChecked }.map { it.text.toString() }
-            if (count !in 1..99 || chosen.size > 2 || kind == "colacion" && starterNames.isEmpty()) { notice("Revisa cantidad, entrada y acompañamientos"); return@button }
+            if (count !in 1..99 || chosen.size > 2) { notice("Revisa la cantidad y los acompañamientos (máximo dos)."); return@button }
+            if (starter != null && starter.selectedItemPosition == 0) { notice("Selecciona la entrada de la colación."); return@button }
             val line = JSONObject().put("quantity", count).put("destination", if (destination.selectedItemPosition == 1) "takeaway" else "dine_in").put("displayName", name)
             if (product.has("id")) { line.put("productId", product.getInt("id")); if (!product.isNull("price")) line.put("seenPrice", product.getInt("price")) } else line.put("customName", name)
             if (food && !fixed) line.put("sides", JSONArray(chosen))
-            if (starter != null) line.put("starter", starterNames[starter.selectedItemPosition])
+            if (starter != null) line.put("starter", starterNames[starter.selectedItemPosition - 1])
             if (notes.text.isNotBlank()) line.put("notes", notes.text.toString().trim())
             val extras = extra.text.toString().split(',').map { it.trim() }.filter { it.isNotEmpty() }
             if (extras.size > 10 || extras.any { it.length > 200 }) { notice("Puedes agregar hasta 10 añadidos de 200 caracteres"); return@button }
             if (extras.isNotEmpty()) line.put("extras", JSONArray(extras))
-            line.put("displayDetails", listOf("Cantidad: $count", chosen.joinToString(" + "), if (starter != null) starterNames[starter.selectedItemPosition] else "", notes.text.toString(), extra.text.toString()).filter { it.isNotBlank() }.joinToString(" · "))
-            cart.add(line); compose()
+            val surchargePerUnit = if (food && destination.selectedItemPosition == 1 && chosen.size == 2) surcharge else 0
+            val hasPrice = product.has("price") && !product.isNull("price")
+            line.put("displaySubtotal", ((if (hasPrice) product.getLong("price") else 0L) + surchargePerUnit) * count)
+            line.put("displayPending", !hasPrice || extras.isNotEmpty())
+            line.put("displayDetails", listOf("Cantidad: $count", chosen.joinToString(" + "), if (starter != null) starterNames[starter.selectedItemPosition - 1] else "", if (surchargePerUnit > 0) "Recargo ${pesos(surchargePerUnit)} c/u" else "", notes.text.toString(), extra.text.toString()).filter { it.isNotBlank() }.joinToString(" · "))
+            if (editingIndex == null) cart.add(line) else cart[editingIndex] = line
+            compose()
         }
         button("Cancelar") { compose() }
     }
     private fun saveOrder() {
         val target = table ?: return
         val id = UUID.randomUUID().toString(); val items = JSONArray()
-        cart.forEach { line -> val copy = JSONObject(line.toString()); copy.remove("displayName"); copy.remove("displayDetails"); items.put(copy) }
+        cart.forEach { line -> val copy = JSONObject(line.toString()); copy.remove("displayName"); copy.remove("displayDetails"); copy.remove("displaySubtotal"); copy.remove("displayPending"); items.put(copy) }
         val order = JSONObject().put("clientRequestId", id).put("clientCreatedAt", Instant.now().toString()).put("lines", items)
         if (target.isNull("attention_id")) order.put("tableId", target.getInt("id")).put("expectedAttentionId", JSONObject.NULL) else order.put("attentionId", target.getInt("attention_id"))
         store.saveOrder(id, order); cart.clear()

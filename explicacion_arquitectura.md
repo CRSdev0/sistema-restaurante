@@ -379,7 +379,7 @@ La app usa Wi-Fi y direcciones privadas, guarda catálogo y mesas consultados, y
 
 El servidor detecta mesas cambiadas, atenciones unidas o cerradas y posibles cargas manuales duplicadas para revisión en caja. El precio vigente lo determina el servidor; `seenPrice` permite destacar cambios. La interfaz web no tiene cola offline persistente: su borrador vive en memoria de la vista.
 
-**Diferencias actuales de interfaz:** Android divide la selección en colación, plato de carta y bebestible, mientras caja usa categorías del catálogo. En Android la primera entrada aparece seleccionada automáticamente; caja exige seleccionarla. Android aún no muestra precios, subtotal ni advertencia de recargo, no permite editar una línea ya agregada (se quita y vuelve a agregar) y no muestra el detalle completo de una atención existente. Una bebida abre su configuración en Android y en caja se agrega directamente. Estas diferencias no son reglas de negocio compartidas ni cambios aprobados.
+**Diferencias actuales de interfaz:** Android divide la selección en colación, plato de carta y bebestible, mientras caja usa categorías del catálogo. Ambas exigen elegir la entrada, muestran precios y recargos estimados, y permiten editar líneas antes de enviar; el servidor determina los importes definitivos. Android todavía no muestra el detalle completo de una atención existente. Una bebida abre su configuración en Android y en caja se agrega directamente.
 
 ## 10. Interfaz web
 
@@ -484,7 +484,7 @@ Estos puntos no deben confundirse con funcionalidades ya resueltas:
 2. **Pedido editado después de un envío incierto:** `compose.js` conserva el identificador y permite editar. El servidor devuelve `duplicate` por ID sin comparar el contenido. Si el primer envío se guardó, los cambios pueden no incorporarse.
 3. **Propinas posteriores a una entrega:** hay un reparto por jornada. Si ya se entregó una parte, no puede rehacerse; faltan repartos complementarios para propinas que llegan después.
 4. **Revisión de cierre basada solo en tipo/ID:** si cambia el saldo de una atención ya revisada, la autorización no se invalida. Falta vincularla a la versión o contenido revisado.
-5. **Menú Android:** siguen las diferencias de selección de entrada, precios, edición y detalle de atención descritas en la sección 9.
+5. **Menú Android:** siguen las diferencias de detalle de atención y configuración de bebidas descritas en la sección 9.
 
 Además siguen pendientes la impresora independiente de cocina, respaldos en nube, catálogo definitivo, firma de distribución de la APK y varias decisiones expresadas en la sección 19 de `LOGICA_DEL_SISTEMA.md`.
 
