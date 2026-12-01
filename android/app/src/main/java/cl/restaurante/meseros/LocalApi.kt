@@ -64,11 +64,26 @@ class LocalApi(private val context: Context, private val store: Store) {
                     "discarded" -> store.update(item.getString("id"), "discarded", "Caja descartó el pedido pendiente")
                 }
             } catch (e: ApiFailure) {
-                if (e.status == 0 || e.status >= 500 || e.status == 401 || e.status == 429 || e.code == "DAY_NOT_OPEN") store.markOffline(item.getString("id"), item.getJSONObject("payload"))
-                if (e.status in 400..499 && e.status != 401 && e.status != 429 && e.code != "DAY_NOT_OPEN") store.update(item.getString("id"), "error", "Requiere revisión: ${e.message}")
-                else store.update(item.getString("id"), item.getString("state"), "No recibido: ${e.message}")
+                if (e.status == 401 || e.code == "DEVICE_NOT_AUTHORIZED") {
+                    store.clearToken(true)
+                    throw e
+                }
+                if (e.status == 0 || e.status >= 500 || e.status == 429 || e.code == "DAY_NOT_OPEN") store.markOffline(item.getString("id"), item.getJSONObject("payload"))
+                if (e.status in 400..499 && e.status != 429 && e.code != "DAY_NOT_OPEN") {
+                    store.update(item.getString("id"), "error", "Requiere revisión: ${e.message}")
+                    try {
+                        val freshCatalog = request("GET", "/api/catalog")
+                        store.prefs.edit().putString("catalog", freshCatalog).commit()
+                    } catch (_: Exception) {}
+                } else store.update(item.getString("id"), item.getString("state"), "No recibido: ${e.message}")
                 return
-            } catch (e: Exception) { store.markOffline(item.getString("id"), item.getJSONObject("payload")); store.update(item.getString("id"), item.getString("state"), "Sin conexión con la central; pendiente de envío"); return }
+            } catch (e: Exception) { store.markOffline(item.getString("id"), item.getJSONObject("payload")); store.update(item.getString("id"), item.getString("state"), "Sin conexión con la central; pendiente de envío"); throw e }
         }
+    }
+    fun ping(status: String = "online", activity: String = "") {
+        if (store.token() == null) return
+        val body = JSONObject().put("status", status)
+        if (activity.isNotBlank()) body.put("activity", activity)
+        request("POST", "/api/mobile/ping", body)
     }
 }

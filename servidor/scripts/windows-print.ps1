@@ -56,7 +56,7 @@ public static class RestaurantPrinter {
             for (int start = 0; start < lines.Length;) {
                 bool large = Array.IndexOf(largeLines, start) >= 0;
                 // El encabezado fijo es ASCII: usar texto nativo evita enviar su imagen raster.
-                if (large && (lines[start] == "COMANDA DE COCINA" || lines[start] == "COMANDA COCINA")) {
+                if (large && (lines[start] == "COMANDA DE COCINA" || lines[start] == "COMANDA COCINA" || lines[start] == "*** BARMAN ***" || lines[start] == "EMMA RESTAURANT")) {
                     byte[] heading = System.Text.Encoding.ASCII.GetBytes(lines[start] + "\n");
                     stream.Write(new byte[] { 27, 33, 48 }, 0, 3);
                     stream.Write(heading, 0, heading.Length);

@@ -76,7 +76,7 @@ test('1. Dos carnes con distinto acompañamiento: cocina recibe cada preparació
   assert.equal(computeAccount(db, attentionId).charges, 16000);
 });
 
-test('Comanda de cocina: solo platos destinados a cocina y sus observaciones', () => {
+test('Comanda de cocina: platos y bebidas separadas con sus observaciones', () => {
   const { db, waiter, products } = setup();
   received(submitOrder(db, waiter, {
     tableId: 1,
@@ -89,7 +89,8 @@ test('Comanda de cocina: solo platos destinados a cocina y sus observaciones', (
   const ticket = jobsOf(db, 'kitchen')[0].payload;
   assert.match(ticket, /^COMANDA DE COCINA\n/);
   assert.match(ticket, /Carne al jugo[\s\S]*Obs: Sin sal[\s\S]*Carne al jugo[\s\S]*Obs: Bien cocido/);
-  assert.doesNotMatch(ticket, /Pisco sour|Pedido #/);
+  assert.match(ticket, /Bien cocido[\s\S]*-{10,}[\s\S]*BEBESTIBLES[\s\S]*Pisco sour/);
+  assert.doesNotMatch(ticket, /Pedido #/);
   db.close();
 });
 
@@ -117,6 +118,23 @@ test('Comanda mixta agrupa mesa y para llevar, y suma entradas por destino', () 
   const payload = jobsOf(db, 'kitchen')[0].payload;
   assert.match(payload, /Mesa 11\n2 x Colación del día -> Arroz\n\s+Obs: Sin sal\n2 x Ensalada Chilena\n\nPara llevar \(Mesa 11\)\n1 x Colación del día -> Puré\n1 x Ensalada Mixta/);
   db.close();
+});
+
+test('Bebestibles al final conservan destino, observaciones y cancelaciones', () => {
+  const { db, cashier, products } = setup();
+  try {
+    const order = received(submitOrder(db, cashier, { tableId: 11, lines: [
+      { productId: products.lata, quantity: 2, destination: 'takeaway', notes: 'Sin hielo' },
+      { productId: products.carne, quantity: 1, destination: 'takeaway' },
+      { productId: products.sour, quantity: 1, destination: 'dine_in' },
+      { productId: products.carne, quantity: 1, destination: 'dine_in' },
+    ] }));
+    const ticket = jobsOf(db, 'kitchen')[0].payload;
+    assert.match(ticket, /Para llevar \(Mesa 11\)[\s\S]*Carne al jugo[\s\S]*-{10,}[\s\S]*BEBESTIBLES\nMesa 11\n1 x Pisco sour\nPara llevar \(Mesa 11\)\n2 x Bebida en lata\n\s+Obs: Sin hielo/);
+    voidOrder(db, cashier, order.orderId, 'Prueba');
+    const notice = jobsOf(db, 'kitchen').find((job: { kind: string }) => job.kind === 'void_notice');
+    assert.match(notice.payload, /Bebida en lata/);
+  } finally { db.close(); }
 });
 
 test('Comanda para llevar identifica al cliente una sola vez', () => {
@@ -222,7 +240,7 @@ test('6. Otro plato sin precio: llega a cocina, queda destacado y no se puede em
   assert.equal(computeAccount(db, attentionId).charges, 7000);
 });
 
-test('7. Alimentos, sour y lata: cada uno a su destino y todos en la cuenta', () => {
+test('7. Cocina recibe alimentos, sour y lata; barman recibe sour', () => {
   const { db, waiter, products } = setup();
   const { attentionId } = received(
     submitOrder(db, waiter, {
@@ -239,7 +257,7 @@ test('7. Alimentos, sour y lata: cada uno a su destino y todos en la cuenta', ()
   assert.equal(kitchen.length, 1);
   assert.equal(bar.length, 1);
   assert.match(kitchen[0].payload, /Carne al jugo/);
-  assert.doesNotMatch(kitchen[0].payload, /sour|lata/i);
+  assert.match(kitchen[0].payload, /Carne al jugo[\s\S]*-{10,}[\s\S]*BEBESTIBLES[\s\S]*Pisco sour[\s\S]*Bebida en lata/i);
   assert.match(bar[0].payload, /BARMAN/);
   assert.match(bar[0].payload, /Pisco sour/);
   assert.doesNotMatch(bar[0].payload, /lata|Carne/i);
@@ -254,7 +272,8 @@ test('7b. La comanda del barman sale por la impresora de caja', async () => {
     kitchen: { send: async (text) => void sent.kitchen.push(text) },
     cashier: { send: async (text) => void sent.cashier.push(text) },
   });
-  assert.equal(sent.kitchen.length, 0);
+  assert.equal(sent.kitchen.length, 1);
+  assert.match(sent.kitchen[0], /Pisco sour/);
   assert.equal(sent.cashier.length, 1);
   assert.match(sent.cashier[0], /BARMAN/);
 });
@@ -273,6 +292,31 @@ test('8. Reintento por mala señal: un solo pedido y una sola comanda', () => {
   assert.equal(second.orderId, first.orderId);
   assert.equal(db.get('SELECT COUNT(*) AS n FROM order_items').n, 1);
   assert.equal(jobsOf(db, 'kitchen').length, 1);
+});
+
+test('8b. Pedido modificado tras un envío ya guardado con el mismo identificador no pierde cambios en silencio', () => {
+  const { db, cashier, products } = setup();
+  const first = received(
+    submitOrder(db, cashier, {
+      clientRequestId: 'caja-pedido-incierto',
+      tableId: 1,
+      lines: [{ productId: products.carne, quantity: 1, destination: 'dine_in' }],
+    }),
+  );
+  assert.throws(
+    () =>
+      submitOrder(db, cashier, {
+        clientRequestId: 'caja-pedido-incierto',
+        tableId: 1,
+        lines: [
+          { productId: products.carne, quantity: 1, destination: 'dine_in' },
+          { productId: products.lata, quantity: 1, destination: 'dine_in' },
+        ],
+      }),
+    { code: 'ORDER_ALREADY_RECORDED_DIFFERENT' },
+  );
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM order_items WHERE attention_id = ?', first.attentionId).n, 1);
+  db.close();
 });
 
 test('9. Impresora desconectada: el pedido se conserva, caja ve la incidencia y solo se reintenta si es seguro', async () => {
@@ -331,6 +375,44 @@ test('11. Pago con efectivo y tarjeta: cada parte conserva su medio sin duplicar
   assert.equal(report.sales.net, 16000);
   assert.equal(report.collections.find((row: any) => row.method === 'cash').applied, 6000);
   assert.equal(report.collections.find((row: any) => row.method === 'card').applied, 10000);
+});
+
+test('11b. Reintento de pago tras respuesta perdida registra un solo abono', () => {
+  const { db, waiter, cashier, products } = setup();
+  const { attentionId } = received(
+    submitOrder(db, waiter, { tableId: 1, lines: [{ productId: products.carne, quantity: 2, destination: 'dine_in' }] }),
+  );
+  const first = registerPayment(db, cashier, {
+    clientRequestId: 'pago-parcial-1',
+    attentionId,
+    method: 'cash',
+    cashTendered: 6000,
+    targetAmount: 6000,
+  });
+  const second = registerPayment(db, cashier, {
+    clientRequestId: 'pago-parcial-1',
+    attentionId,
+    method: 'cash',
+    cashTendered: 6000,
+    targetAmount: 6000,
+  });
+  assert.equal(first.duplicate, false);
+  assert.equal(second.duplicate, true);
+  assert.equal(second.id, first.id);
+  assert.equal(computeAccount(db, attentionId).balance, 10000);
+  assert.equal(db.get('SELECT COUNT(*) AS n FROM payments WHERE attention_id = ?', attentionId).n, 1);
+
+  assert.throws(
+    () =>
+      registerPayment(db, cashier, {
+        clientRequestId: 'pago-parcial-1',
+        attentionId,
+        method: 'card',
+        amountPaid: 10000,
+      }),
+    { code: 'PAYMENT_REQUEST_CONFLICT' },
+  );
+  db.close();
 });
 
 test('12. Unión de mesas con abonos: consumos y pagos una sola vez, conservando el origen', () => {
@@ -679,6 +761,17 @@ test('22. Cierre con pendientes: el cajero no cierra hasta que el gerente los re
   openDay(db, cashier, 50000);
   assert.ok(listPending(db).some((entry) => entry.type === 'open_attention' && entry.id === attentionId));
   assert.throws(() => closeDay(db, cashier, 50000), { code: 'PENDING_REVIEW_REQUIRED' });
+});
+
+test('22b. Si un pendiente ya revisado cambia de saldo antes de cerrar, exige nueva revisión', () => {
+  const { db, admin, cashier, attentionId } = billOf20000();
+  reviewPending(db, admin, 'Autorizado con saldo de $20.000');
+  registerPayment(db, cashier, { attentionId, method: 'cash', cashTendered: 5000, targetAmount: 5000 });
+  assert.throws(() => closeDay(db, cashier, 55000), { code: 'PENDING_REVIEW_REQUIRED' });
+  reviewPending(db, admin, 'Revisado nuevamente con saldo de $15.000');
+  const report = closeDay(db, cashier, 55000);
+  assert.equal(report.exceptions.reviews.length, 2);
+  db.close();
 });
 
 test('23. Dos meseros en una misma mesa: misma atención y queda quién envió cada pedido', () => {

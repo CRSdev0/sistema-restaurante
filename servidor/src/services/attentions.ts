@@ -16,6 +16,25 @@ export type Account = {
   availableForRefund: number;
 };
 
+export type ConsomeSummary = {
+  consomes: number;
+  dishes: number;
+  excess: number;
+};
+
+/** Cuenta los consomés de cortesía vigentes frente a los platos en mesa de la atención. */
+export function computeConsomeSummary(db: Db, attentionId: number): ConsomeSummary {
+  const row = db.get<{ consomes: number; dishes: number }>(
+    `SELECT COALESCE(SUM(CASE WHEN consome = 1 THEN 1 ELSE 0 END), 0) AS consomes,
+            COALESCE(SUM(CASE WHEN destination = 'dine_in' AND kind IN ('colacion', 'carta', 'otro') THEN 1 ELSE 0 END), 0) AS dishes
+     FROM order_items WHERE attention_id = ? AND status = 'active'`,
+    attentionId,
+  );
+  const consomes = row?.consomes ?? 0;
+  const dishes = row?.dishes ?? 0;
+  return { consomes, dishes, excess: Math.max(0, consomes - dishes) };
+}
+
 export function requireOpenDay(db: Db): { id: number; date: string; opening_float: number; opened_at: string } {
   const day = db.get("SELECT * FROM business_days WHERE status = 'open'");
   if (!day) throw new DomainError('DAY_NOT_OPEN', 'La caja no está abierta', 409);
@@ -143,7 +162,24 @@ export function mergeAttentions(db: Db, actor: Actor, targetId: number, sourceId
       nowIso(),
       sourceId,
     );
-    db.run("UPDATE attentions SET status = 'open' WHERE id = ?", targetId);
+    const mergedTimerStart =
+      target.timer_started_at && source.timer_started_at
+        ? target.timer_started_at <= source.timer_started_at
+          ? target.timer_started_at
+          : source.timer_started_at
+        : target.timer_started_at ?? source.timer_started_at ?? null;
+    const mergedServed =
+      mergedTimerStart && target.served_at && source.served_at
+        ? target.served_at >= source.served_at
+          ? target.served_at
+          : source.served_at
+        : null;
+    db.run(
+      "UPDATE attentions SET status = 'open', timer_started_at = ?, served_at = ? WHERE id = ?",
+      mergedTimerStart,
+      mergedServed,
+      targetId,
+    );
     audit(db, actor, 'attention.merged', {
       entity: 'attention',
       entityId: targetId,
@@ -180,6 +216,26 @@ export function moveAttention(db: Db, actor: Actor, attentionId: number, fromTab
       attentionId,
       before: { tableId: fromTableId },
       after: { tableId: toTableId },
+    });
+  });
+}
+
+export function markAttentionServed(db: Db, actor: Actor, attentionId: number, served = true): void {
+  assertCan(db, actor, 'attention.close');
+  db.tx(() => {
+    const attention = requireAttention(db, attentionId);
+    if (!isActive(attention.status)) throw new DomainError('ATTENTION_NOT_ACTIVE', 'La atención no está abierta');
+    if (attention.kind !== 'dine_in') throw invalid('TABLE_SERVICE_ONLY', 'Solo las mesas se pueden marcar como servidas');
+    const now = nowIso();
+    const timerStartedAt = attention.timer_started_at ?? attention.opened_at ?? now;
+    const servedAt = served ? now : null;
+    db.run('UPDATE attentions SET timer_started_at = ?, served_at = ? WHERE id = ?', timerStartedAt, servedAt, attentionId);
+    audit(db, actor, served ? 'attention.served' : 'attention.unserved', {
+      entity: 'attention',
+      entityId: attentionId,
+      attentionId,
+      before: { timer_started_at: attention.timer_started_at, served_at: attention.served_at },
+      after: { timer_started_at: timerStartedAt, served_at: servedAt },
     });
   });
 }
@@ -263,8 +319,8 @@ export function settleEmptyTakeaway(db: Db, actor: Actor, attentionId: number, r
 export function attentionLabel(db: Db, attentionId: number): string {
   const tables = db
     .all<{ name: string }>(
-      `SELECT DISTINCT d.name FROM attention_tables t JOIN dining_tables d ON d.id = t.table_id
-       WHERE t.attention_id = ? ORDER BY d.id`,
+      `SELECT DISTINCT d.name, d.sort_order, d.id FROM attention_tables t JOIN dining_tables d ON d.id = t.table_id
+       WHERE t.attention_id = ? ORDER BY d.sort_order, d.id`,
       attentionId,
     )
     .map((row) => row.name);
@@ -302,7 +358,7 @@ export function getAttention(db: Db, attentionId: number) {
   return {
     ...attention,
     label: attention.label ?? attentionLabel(db, attentionId),
-    tipPercent: Number(db.get("SELECT value FROM settings WHERE key = 'tip_percent'").value),
+    tipPercent: attention.kind === 'takeaway' ? 0 : Number(db.get("SELECT value FROM settings WHERE key = 'tip_percent'").value),
     tables: db.all(
       `SELECT d.id, d.name, t.origin_attention_id FROM attention_tables t
        JOIN dining_tables d ON d.id = t.table_id WHERE t.attention_id = ?`,
@@ -317,6 +373,7 @@ export function getAttention(db: Db, attentionId: number) {
     payments: db.all('SELECT * FROM payments WHERE attention_id = ? ORDER BY id', attentionId),
     refunds: db.all('SELECT * FROM refunds WHERE attention_id = ? ORDER BY id', attentionId),
     account: computeAccount(db, attentionId),
+    consomeSummary: computeConsomeSummary(db, attentionId),
   };
 }
 
@@ -329,6 +386,8 @@ export function listActiveAttentions(db: Db) {
         ...attention,
         label: attention.label ?? attentionLabel(db, id),
         account: computeAccount(db, id),
+        active_item_count: db.get<{ count: number }>("SELECT COUNT(*) AS count FROM order_items WHERE attention_id = ? AND status = 'active'", id)!.count,
+        consomeSummary: computeConsomeSummary(db, id),
         table_ids: db
           .all<{ table_id: number }>('SELECT DISTINCT table_id FROM attention_tables WHERE attention_id = ?', id)
           .map((row) => row.table_id),
@@ -348,6 +407,17 @@ export function listRecentAttentions(db: Db, limit = 50) {
 
 export function listTables(db: Db) {
   return db
-    .all('SELECT id, name FROM dining_tables WHERE active = 1 ORDER BY id')
-    .map((table) => ({ ...table, attention_id: activeAttentionForTable(db, table.id) }));
+    .all('SELECT id, name FROM dining_tables WHERE active = 1 ORDER BY sort_order, id')
+    .map((table) => {
+      const active = db.get<{ id: number; status: string }>(
+        `SELECT a.id, a.status FROM attentions a JOIN attention_tables t ON t.attention_id = a.id
+         WHERE t.table_id = ? AND a.status IN ${ACTIVE} LIMIT 1`,
+        table.id,
+      );
+      return {
+        ...table,
+        attention_id: active?.id ?? null,
+        attention_status: active?.status ?? null,
+      };
+    });
 }

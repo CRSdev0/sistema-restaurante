@@ -90,6 +90,9 @@ textarea { resize: vertical; min-height: 70px; }
 .nav a:hover { background: #38342e; }
 .nav a[aria-current='page'] { background: #f2efe9; color: #23201c; font-weight: 600; }
 .nav .badge { background: #e6b84a; color: #23201c; }
+.nav-takeaway-counts { display: inline-flex; gap: 4px; margin-left: 5px; }
+.nav .badge.takeaway-unpaid { background: #c9362b; color: #fff; }
+.nav .badge.takeaway-undelivered { background: #f1a83c; color: #24180b; }
 .nav-user { margin-top: auto; padding: 10px; font-size: 0.85rem; display: flex; flex-direction: column; gap: 6px; }
 .nav-user button { background: transparent; border-color: #58534b; color: inherit; }
 .nav-user button:hover:not(:disabled) { background: #38342e; border-color: #58534b; }
@@ -128,16 +131,19 @@ th.num { text-align: right; }
 .pin-pad button { min-height: 54px; font-size: 1.2rem; }
 
 /* Mesas */
-.table-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.table-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(162px, 1fr)); gap: 10px; }
 .table-card {
-  display: flex; flex-direction: column; gap: 4px; align-items: flex-start; text-align: left;
-  min-height: 96px; padding: 10px 12px; height: auto;
+  display: flex; flex-direction: column; gap: 5px; align-items: flex-start; text-align: left;
+  min-height: 106px; padding: 10px 12px; height: auto;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); cursor: pointer;
 }
 .table-card .name { font-weight: 600; font-size: 1.05rem; }
 .table-card.busy { background: var(--accent-soft); border-color: #a8cdc9; }
 .table-card.busy:hover:not(:disabled) { background: #d2e6e3; border-color: var(--accent); }
 .table-card.bill { background: #e7e4f4; border-color: #bcb5de; }
 .table-card.bill:hover:not(:disabled) { background: #dcd8ef; border-color: #8f85c7; }
+.table-card .serve-btn { margin-top: 2px; width: 100%; background: var(--surface); font-weight: 600; }
+.table-card .serve-btn:hover:not(:disabled) { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
 
 /* Pedido */
 .compose { display: grid; grid-template-columns: 1fr 340px; gap: 14px; align-items: start; }

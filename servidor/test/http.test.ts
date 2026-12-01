@@ -22,6 +22,93 @@ async function start() {
   return { db, app, call, admin, adminToken: login.body.token as string };
 }
 
+test('Gastos: salida única de caja pendiente hasta revisión del gerente', async () => {
+  const { db, app, call, adminToken } = await start();
+  try {
+    const cashier = await call('POST', '/api/users', adminToken, { name: 'Cajera gastos', role: 'cashier', pin: '1234' });
+    const login = await call('POST', '/api/auth/login', undefined, { userId: cashier.body.id, pin: '1234' });
+    const token = login.body.token;
+    await call('POST', '/api/day/open', token, { openingFloat: 20000 });
+    const payload = { name: 'Gas', amount: 3500, clientRequestId: 'gasto-prueba-1' };
+    const first = await call('POST', '/api/expenses', token, payload);
+    assert.equal(first.status, 200);
+    assert.equal((await call('POST', '/api/expenses', token, payload)).body.id, first.body.id);
+    assert.equal((await call('POST', '/api/expenses', token, { ...payload, amount: 4000 })).status, 409);
+    const expenses = await call('GET', '/api/expenses', token);
+    assert.equal(expenses.body.length, 1);
+    assert.equal(expenses.body[0].reviewed_at, null);
+    const day = db.get("SELECT id FROM business_days WHERE status='open'");
+    const report = await call('GET', `/api/days/${day.id}/report`, token);
+    assert.equal(report.body.cashDrawer.expected, 16500);
+    assert.equal(report.body.cashDrawer.expensesAndWithdrawals, 3500);
+    assert.ok((await call('GET', '/api/day/pending', token)).body.pending.some((item: { type: string }) => item.type === 'expense_review'));
+    assert.equal((await call('POST', `/api/expenses/${first.body.id}/review`, token)).status, 403);
+    assert.equal((await call('POST', `/api/expenses/${first.body.id}/review`, adminToken)).status, 200);
+    assert.ok((await call('GET', '/api/expenses', token)).body[0].reviewed_at);
+    assert.ok(!(await call('GET', '/api/day/pending', token)).body.pending.some((item: { type: string }) => item.type === 'expense_review'));
+  } finally { await app.close(); db.close(); }
+});
+
+test('Empanadas para llevar crea comanda y cuenta una sola vez sin registrar pago', async () => {
+  const { db, app, call, adminToken } = await start();
+  try {
+    await call('POST', '/api/catalog/products', adminToken, { name: 'Empanada de Pino', category: 'Carta', kind: 'carta', price: 2500, sidesChangeable: false });
+    await call('POST', '/api/day/open', adminToken, { openingFloat: 0 });
+    const payload = { quantity: 2, clientRequestId: 'empanadas-prueba' };
+    const first = await call('POST', '/api/orders/empanadas-takeaway', adminToken, payload);
+    assert.equal(first.status, 200);
+    const repeat = await call('POST', '/api/orders/empanadas-takeaway', adminToken, payload);
+    assert.equal(repeat.body.duplicate, true);
+    assert.equal(repeat.body.attentionId, first.body.attentionId);
+    assert.equal(db.get('SELECT COUNT(*) n FROM orders').n, 1);
+    assert.equal(db.get('SELECT COUNT(*) n FROM payments').n, 0);
+    const jobs = db.all('SELECT destination, kind, payload FROM print_jobs ORDER BY id');
+    assert.equal(jobs.length, 2);
+    assert.equal(jobs[0].destination, 'kitchen');
+    assert.match(jobs[0].payload, /2 x Empanada de Pino/);
+    assert.equal(jobs[1].destination, 'cashier');
+    assert.match(jobs[1].payload, /^CUENTA COMERCIO/);
+    assert.match(jobs[1].payload, /5\.000/);
+    assert.equal((await call('POST', '/api/orders/empanadas-takeaway', adminToken, { ...payload, quantity: 3 })).status, 409);
+  } finally { await app.close(); db.close(); }
+});
+
+test('Un pedido normal para llevar genera comanda y ambas cuentas sin duplicarlas al reintentar', async () => {
+  const { db, app, call, adminToken } = await start();
+  try {
+    const product = await call('POST', '/api/catalog/products', adminToken, { name: 'Carne', category: 'Carta', kind: 'carta', price: 8000 });
+    await call('POST', '/api/day/open', adminToken, { openingFloat: 0 });
+    const attention = await call('POST', '/api/attentions', adminToken, { kind: 'takeaway', label: 'Juan' });
+    const payload = { clientRequestId: 'pedido-llevar-1', attentionId: attention.body.id, lines: [{ productId: product.body.id, quantity: 2, destination: 'takeaway' }] };
+    assert.equal((await call('POST', '/api/orders', adminToken, payload)).status, 200);
+    assert.equal((await call('POST', '/api/orders', adminToken, payload)).body.status, 'duplicate');
+    const jobs = db.all('SELECT kind, destination, payload FROM print_jobs WHERE attention_id = ? ORDER BY id', attention.body.id);
+    assert.equal(jobs.length, 3);
+    assert.equal(jobs[0].kind, 'order');
+    assert.match(jobs[1].payload, /^CUENTA CLIENTE/);
+    assert.match(jobs[2].payload, /^CUENTA COMERCIO/);
+    assert.equal(db.get('SELECT COUNT(*) n FROM payments').n, 0);
+  } finally { await app.close(); db.close(); }
+});
+
+test('Prueba de impresión local usa el destino elegido sin crear ventas', async () => {
+  const db = new Db(':memory:');
+  const admin = bootstrapAdmin(db)!;
+  const calls: string[] = [];
+  const app = createServer(db, { printTest: async (printer) => { calls.push(printer); } });
+  try {
+    const login = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { userId: admin.userId, pin: admin.pin } });
+    const headers = { authorization: `Bearer ${login.json().token}` };
+    assert.equal((await app.inject({ method: 'POST', url: '/api/print-test', payload: { printer: 'cashier' } })).statusCode, 401);
+    assert.equal((await app.inject({ method: 'POST', url: '/api/print-test', headers, remoteAddress: '192.168.1.9', payload: { printer: 'cashier' } })).statusCode, 403);
+    const testResult = await app.inject({ method: 'POST', url: '/api/print-test', headers, payload: { printer: 'kitchen' } });
+    assert.equal(testResult.statusCode, 200);
+    assert.deepEqual(calls, ['kitchen']);
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM orders').n, 0);
+    assert.equal(db.get('SELECT COUNT(*) AS n FROM payments').n, 0);
+  } finally { await app.close(); db.close(); }
+});
+
 test('Teléfono asignado identifica al mesero sin PIN y la revocación corta el acceso', async () => {
   const { db, app, call, adminToken } = await start();
   try {

@@ -1,5 +1,7 @@
 import { api, can } from '../api.js';
 import { dateTime, fill, formDialog, h, hour, infoDialog, METHODS, moneyInput, openDialog, pesos, toast } from '../dom.js';
+import { formatElapsed } from './tables.js';
+import { cashChange } from '../payment-calculation.js';
 
 const refresh = () => window.dispatchEvent(new Event('caja:refresh'));
 
@@ -93,14 +95,22 @@ function extraDialog(item) {
  */
 function paymentDialog(attention, selectedItems = null) {
   const { account } = attention;
-  const payable = attention.items.filter((item) => item.status === 'active' && !item.paid_by_selection);
-  const state = { method: 'cash', mode: selectedItems ? 'units' : 'all', parts: 2, partAmount: null, selected: new Set(selectedItems ?? []) };
+  const takeaway = attention.kind === 'takeaway';
+  const payable = attention.items.filter((item) => item.status === 'active' && !item.paid_by_selection && !(item.kind === 'consome' && item.unit_total === 0));
+  const state = { method: 'cash', mode: selectedItems && !takeaway ? 'units' : 'all', parts: 2, partAmount: null, selected: new Set(selectedItems ?? []) };
+  // Se conserva al reintentar el mismo cobro para no duplicar el pago si se perdió la respuesta.
+  let requestId = crypto.randomUUID();
+  let uncertain = false;
+  let lastCashDue;
 
   return openDialog((close) => {
     const error = h('p', { class: 'dialog-error', role: 'alert' });
+    const cashPayment = moneyInput({ id: 'cash-payment' });
     const cashTendered = moneyInput({ id: 'pay-tendered' });
     const changeGiven = moneyInput({ id: 'pay-change' });
+    changeGiven.readOnly = true;
     const amountPaid = moneyInput({ id: 'pay-amount' });
+    if (takeaway) { amountPaid.setMoney(account.balance); amountPaid.readOnly = true; }
     const customTarget = moneyInput({ id: 'pay-target' });
     const submit = h('button', { class: 'primary' }, 'Registrar pago');
 
@@ -117,6 +127,10 @@ function paymentDialog(attention, selectedItems = null) {
       return account.balance;
     };
     const tipFor = (due) => Math.round((due * attention.tipPercent) / 100);
+    const updateAutomaticChange = () => {
+      if (uncertain) return;
+      changeGiven.setMoney(cashChange(cashTendered.money(), cashPayment.money()));
+    };
 
     const paidNow = () => {
       if (state.method !== 'cash') return amountPaid.money();
@@ -132,6 +146,15 @@ function paymentDialog(attention, selectedItems = null) {
       let valid = Boolean(due) && due <= account.balance;
       if (due > account.balance) {
         lines.push(h('p', { class: 'dialog-error' }, `La parte supera el saldo de ${pesos(account.balance)}`));
+      }
+      if (state.method === 'cash') {
+        const intended = cashPayment.money();
+        const tendered = cashTendered.money();
+        if (intended === null || intended <= 0 || tendered === null) valid = false;
+        else if (tendered < intended) {
+          lines.push(h('p', { class: 'dialog-error' }, 'El efectivo entregado es menor que el importe que paga el cliente.'));
+          valid = false;
+        }
       }
       // Sin vuelto aún no se sabe cuánta propina hay: no se muestra un importe que podría no ser cierto.
       const awaitingChange = state.method === 'cash' && (cashTendered.money() ?? 0) > (due ?? 0) && changeGiven.money() === null;
@@ -150,7 +173,7 @@ function paymentDialog(attention, selectedItems = null) {
         const tip = paid - applied;
         lines.push(
           h('div', { class: 'split-line' }, 'A la cuenta', h('span', { class: 'num' }, pesos(applied))),
-          h(
+          !takeaway && h(
             'div',
             { class: 'split-line' },
             tip > 0 && tip < tipFor(due) ? 'Propina incompleta' : 'Propina',
@@ -158,6 +181,14 @@ function paymentDialog(attention, selectedItems = null) {
           ),
           h('div', { class: 'split-line' }, 'Saldo que queda', h('span', { class: 'num' }, pesos(account.balance - applied))),
         );
+        if (takeaway && paid > due) {
+          lines.push(h('p', { class: 'dialog-error' }, 'Para llevar no lleva propina. Ajusta el importe o el vuelto.'));
+          valid = false;
+        }
+        if (takeaway && paid < due) {
+          lines.push(h('p', { class: 'dialog-error' }, 'El pedido para llevar debe pagarse por el total.'));
+          valid = false;
+        }
         if (state.mode === 'units' && paid < due) {
           lines.push(h('p', { class: 'dialog-error' }, 'El pago no cubre las unidades seleccionadas.'));
           valid = false;
@@ -168,14 +199,10 @@ function paymentDialog(attention, selectedItems = null) {
     };
 
     const setExact = (amount) => {
+      if (uncertain) return;
       if (state.method === 'cash') {
-        const tendered = cashTendered.money();
-        if (tendered === null || tendered < amount) {
-          cashTendered.setMoney(amount);
-          changeGiven.setMoney(0);
-        } else {
-          changeGiven.setMoney(tendered - amount);
-        }
+        cashPayment.setMoney(amount);
+        updateAutomaticChange();
       } else {
         amountPaid.setMoney(amount);
       }
@@ -183,28 +210,35 @@ function paymentDialog(attention, selectedItems = null) {
     };
 
     const paintInputs = () => {
+      const currentDue = dueNow();
+      if (currentDue !== lastCashDue && !uncertain) {
+        cashPayment.setMoney(currentDue > 0 ? currentDue : null);
+        lastCashDue = currentDue;
+      }
+      updateAutomaticChange();
       const due = dueNow() ?? 0;
       const withTip = due + tipFor(due);
+      for (const field of [cashPayment, cashTendered, changeGiven, amountPaid, customTarget]) field.disabled = uncertain;
       const quick = h(
         'div',
         { class: 'chips' },
-        h('button', { type: 'button', disabled: !due, onclick: () => setExact(due) }, `Sin propina ${pesos(due)}`),
-        h('button', { type: 'button', disabled: !due, onclick: () => setExact(withTip) }, `Con propina ${pesos(withTip)}`),
+        h('button', { type: 'button', disabled: !due || uncertain, onclick: () => setExact(due) }, `${takeaway ? 'Total' : 'Sin propina'} ${pesos(due)}`),
+        !takeaway && h('button', { type: 'button', disabled: !due || uncertain, onclick: () => setExact(withTip) }, `Con propina ${pesos(withTip)}`),
       );
-      fill(inputArea, h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'El cliente paga'), quick),
+      fill(inputArea, !takeaway && h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'El cliente paga'), quick),
         state.method === 'cash'
-          ? h(
-              'div',
-              { class: 'two-col' },
-              h('div', { class: 'field' }, h('label', { for: 'pay-tendered' }, 'Efectivo entregado'), cashTendered),
-              h('div', { class: 'field' }, h('label', { for: 'pay-change' }, 'Vuelto'), changeGiven),
-            )
+          ? [
+              !takeaway && h('div', { class: 'field' }, h('label', { for: 'cash-payment' }, 'Importe que paga el cliente'), cashPayment),
+              h('div', { class: 'two-col' },
+                h('div', { class: 'field' }, h('label', { for: 'pay-tendered' }, 'Efectivo que entrega el cliente'), cashTendered),
+                h('div', { class: 'field' }, h('label', { for: 'pay-change' }, 'Vuelto'), changeGiven)),
+            ]
           : h(
               'div',
               { class: 'field' },
-              h('label', { for: 'pay-amount' }, 'Importe recibido (con propina, si dejó)'),
+              h('label', { for: 'pay-amount' }, takeaway ? 'Importe recibido' : 'Importe recibido (con propina, si dejó)'),
               amountPaid,
-              h('span', { class: 'muted small' }, 'Si dejó un punto medio, escribe el monto: la diferencia queda como propina.'),
+              !takeaway && h('span', { class: 'muted small' }, 'Si dejó un punto medio, escribe el monto: la diferencia queda como propina.'),
             ),
       );
       paintPreview();
@@ -226,13 +260,16 @@ function paymentDialog(attention, selectedItems = null) {
         h('button', {
           type: 'button',
           class: 'chip',
+          disabled: uncertain,
           'aria-pressed': String(state.mode === mode),
           onclick: () => {
+            if (uncertain) return;
             state.mode = mode;
             if (mode === 'parts') loadParts();
             else { paintModes(); paintInputs(); }
           },
         }, label);
+      if (takeaway) { fill(modeArea); return; }
       fill(modeArea, h(
           'div',
           { class: 'field' },
@@ -244,9 +281,9 @@ function paymentDialog(attention, selectedItems = null) {
             'div',
             { class: 'row' },
             h('span', {}, 'Personas que faltan por pagar:'),
-            h('button', { type: 'button', 'aria-label': 'Menos', disabled: state.parts <= 1, onclick: () => { state.parts--; loadParts(); } }, '−'),
+            h('button', { type: 'button', 'aria-label': 'Menos', disabled: state.parts <= 1 || uncertain, onclick: () => { state.parts--; loadParts(); } }, '−'),
             h('span', { class: 'strong' }, state.parts),
-            h('button', { type: 'button', 'aria-label': 'Más', onclick: () => { state.parts++; loadParts(); } }, '+'),
+            h('button', { type: 'button', 'aria-label': 'Más', disabled: uncertain, onclick: () => { state.parts++; loadParts(); } }, '+'),
           ),
         state.mode === 'units' &&
           h(
@@ -259,7 +296,7 @@ function paymentDialog(attention, selectedItems = null) {
                 h('input', {
                   type: 'checkbox',
                   checked: state.selected.has(item.id),
-                  disabled: Boolean(selectedItems),
+                  disabled: Boolean(selectedItems) || uncertain,
                   onchange: (event) => {
                     if (event.target.checked) state.selected.add(item.id);
                     else state.selected.delete(item.id);
@@ -276,7 +313,12 @@ function paymentDialog(attention, selectedItems = null) {
       );
     };
 
-    for (const input of [cashTendered, changeGiven, amountPaid]) input.addEventListener('input', paintPreview);
+    cashTendered.addEventListener('input', () => {
+      updateAutomaticChange();
+      paintPreview();
+    });
+    cashPayment.addEventListener('input', () => { updateAutomaticChange(); paintPreview(); });
+    amountPaid.addEventListener('input', paintPreview);
     customTarget.addEventListener('input', paintInputs);
 
     const methodChips = h('div', { class: 'chips' });
@@ -285,8 +327,14 @@ function paymentDialog(attention, selectedItems = null) {
           h('button', {
             type: 'button',
             class: 'chip',
+            disabled: uncertain,
             'aria-pressed': String(state.method === value),
-            onclick: () => { state.method = value; paintMethods(); paintInputs(); },
+            onclick: () => {
+              if (uncertain) return;
+              state.method = value;
+              paintMethods();
+              paintInputs();
+            },
           }, label),
         ),
       );
@@ -297,7 +345,7 @@ function paymentDialog(attention, selectedItems = null) {
     submit.addEventListener('click', async () => {
       error.textContent = '';
       submit.disabled = true;
-      const body = { attentionId: attention.id, method: state.method };
+      const body = { clientRequestId: requestId, attentionId: attention.id, method: state.method };
       if (state.method === 'cash') {
         body.cashTendered = cashTendered.money();
         const change = changeGiven.money();
@@ -309,11 +357,25 @@ function paymentDialog(attention, selectedItems = null) {
       if (state.mode === 'units') body.itemIds = [...state.selected];
       try {
         const result = await api.post('/payments', body);
-        toast(result.tip > 0 ? `Pago registrado, propina ${pesos(result.tip)}` : 'Pago registrado');
+        if (result.duplicate) {
+          toast('El pago ya había quedado registrado');
+        } else {
+          toast(result.tip > 0 ? `Pago registrado, propina ${pesos(result.tip)}` : 'Pago registrado');
+        }
         close(result);
         refresh();
       } catch (failure) {
-        error.textContent = failure.message;
+        if (failure.code === 'NETWORK' || failure.status >= 500) {
+          uncertain = true;
+          submit.textContent = 'Reintentar cobro';
+          paintMethods();
+          paintModes();
+          paintInputs();
+          error.textContent = 'No se sabe si la respuesta llegó. Reintenta con este botón para confirmar el cobro sin duplicar el pago.';
+        } else {
+          requestId = crypto.randomUUID();
+          error.textContent = failure.message;
+        }
         submit.disabled = false;
       }
     });
@@ -429,7 +491,7 @@ async function moveDialog(attention) {
 }
 
 async function printBill(attention) {
-  const choice = await openDialog((close) => [
+  const choice = attention.kind === 'takeaway' ? 'normal' : await openDialog((close) => [
     h('h2', {}, 'Imprimir cuenta'),
     h('div', { class: 'stack' },
       h('button', { onclick: () => close('normal') }, 'Impresión normal'),
@@ -447,7 +509,7 @@ async function printBill(attention) {
   }
   while (true) {
     const selected = new Set();
-    const items = attention.items.filter((item) => item.status === 'active');
+    const items = attention.items.filter((item) => item.status === 'active' && !(item.kind === 'consome' && item.unit_total === 0));
     const ids = await openDialog((close) => {
     const total = h('p', { class: 'strong' }, 'Seleccionado: $0');
     const next = h('button', { class: 'primary', disabled: true, onclick: () => close([...selected]) }, 'Imprimir esta cuenta');
@@ -471,7 +533,7 @@ async function printBill(attention) {
       refresh();
       if (!payment) return;
       attention = await api.get(`/attentions/${attention.id}`);
-      if (attention.account.balance <= 0 || !attention.items.some((item) => item.status === 'active' && !item.paid_by_selection)) return;
+      if (attention.account.balance <= 0 || !attention.items.some((item) => item.status === 'active' && !(item.kind === 'consome' && item.unit_total === 0) && !item.paid_by_selection)) return;
     } catch (error) { toast(error.message, 'error'); return; }
   }
 }
@@ -492,6 +554,9 @@ function unitRow(item, attention, canEdit) {
   const details = [
     item.destination === 'takeaway' ? 'Para llevar' : null,
     item.starter ? `Entrada: ${item.starter}` : null,
+    item.consome && item.kind !== 'consome' ? 'Consomé' : null,
+    item.spicy ? `Picante: ${item.spicy}` : null,
+    item.cooking_level ? `Cocción: ${item.cooking_level}` : null,
     item.sides.length > 0 ? item.sides.join(' + ') : null,
     item.notes ? `Obs: ${item.notes}` : null,
   ].filter(Boolean);
@@ -559,6 +624,24 @@ export async function attentionView(id) {
   const canEdit = can('item.price') && (active || correctable);
   const canCharge = can('payment.register') && account.balance > 0 && account.pendingPrices === 0 && (active || attention.settlement_pending === 1);
   const [statusLabel, statusClass] = STATUS[attention.status];
+  const timerStart = attention.timer_started_at ?? attention.opened_at;
+  const isServed = Boolean(attention.served_at);
+  const elapsed = formatElapsed(timerStart, attention.served_at);
+  let timerBadge = null;
+  if (attention.kind === 'dine_in' && active && elapsed) {
+    if (isServed) {
+      timerBadge = h('span', { class: 'badge ok num' }, `✔ Mesa servida (${elapsed.text})`);
+    } else {
+      const tone = elapsed.totalSec >= 35 * 60 ? 'danger' : elapsed.totalSec >= 20 * 60 ? 'warn' : 'accent';
+      timerBadge = h('span', { class: `badge ${tone} num` }, `⏱ Tiempo: ${elapsed.text}`);
+    }
+  }
+
+  const toggleServed = async (served) => {
+    await api.post(`/attentions/${attention.id}/served`, { served });
+    toast(served ? 'Mesa marcada como servida (tiempo detenido)' : 'Tiempo de espera reanudado');
+    refresh();
+  };
 
   const itemsByOrder = attention.orders.map((order) => ({ order, units: attention.items.filter((item) => item.order_id === order.id) }));
 
@@ -576,16 +659,29 @@ export async function attentionView(id) {
       h('span', { class: `big ${account.balance < 0 ? 'danger-text' : ''}` }, pesos(Math.abs(account.balance))),
       account.tips > 0 && [h('span', { class: 'muted' }, 'Propina recibida'), h('span', { class: 'num muted' }, pesos(account.tips))],
     ),
+    attention.consomeSummary?.excess > 0 &&
+      h(
+        'div',
+        { class: 'notice' },
+        `Advertencia de consomés: Se registraron ${attention.consomeSummary.consomes} consomés de cortesía para ${attention.consomeSummary.dishes} plato(s) en mesa (${attention.consomeSummary.excess} de exceso).`,
+      ),
     account.pendingPrices > 0 && h('div', { class: 'notice' }, `${account.pendingPrices} con precio pendiente: complétalos para emitir la cuenta y cobrar.`),
     attention.settlement_pending === 1 && h('div', { class: 'notice' }, 'Esta atención cerrada recibió una corrección y aún no cuadra.'),
     h(
       'div',
       { class: 'action-list' },
+      active && attention.kind === 'dine_in' && can('attention.close') && !isServed &&
+        h('button', { onclick: () => toggleServed(true) }, '✔ Mesa servida (detener tiempo)'),
+      active && attention.kind === 'dine_in' && can('attention.close') && isServed &&
+        h('button', { onclick: () => toggleServed(false) }, '↺ Reanudar tiempo de espera'),
       active && can('order.submit') && h('button', { onclick: () => (location.hash = `#/pedido/atencion/${attention.id}`) }, 'Agregar Comida o Bebestible'),
       active && can('attention.bill') && h('button', { disabled: account.pendingPrices > 0, onclick: () => printBill(attention) }, attention.status === 'bill_requested' ? 'Imprimir cuenta de nuevo' : 'Imprimir cuenta'),
       can('payment.register') && (active || attention.settlement_pending === 1) && h('button', { class: 'primary', disabled: !canCharge, onclick: () => paymentDialog(attention) }, 'Cobrar'),
       can('refund.register') && account.availableForRefund > 0 && h('button', { class: 'primary', onclick: () => refundDialog(attention) }, `Devolver ${pesos(account.availableForRefund)}`),
-      active && can('attention.close') && h('button', { disabled: account.balance !== 0 || account.pendingPrices > 0 || account.refundsPending > 0, onclick: () => runAction(`/attentions/${attention.id}/close`, 'Atención cerrada') }, 'Cerrar atención'),
+      active && can('attention.close') && h('button', {
+        disabled: account.balance !== 0 || account.pendingPrices > 0 || account.refundsPending > 0,
+        onclick: () => runAction(`/attentions/${attention.id}/close`, attention.kind === 'takeaway' ? 'Pedido entregado' : 'Atención cerrada'),
+      }, attention.kind === 'takeaway' ? 'Pedido entregado' : 'Cerrar atención'),
       active && attention.kind === 'dine_in' && can('attention.merge') && h('button', { onclick: () => mergeDialog(attention) }, 'Unir con otra'),
       active && attention.kind === 'dine_in' && can('attention.move') && h('button', { onclick: () => moveDialog(attention) }, 'Mover de mesa'),
       active && can('attention.close') && attention.items.every((item) => item.status === 'voided') && account.applied === 0 &&
@@ -632,41 +728,68 @@ export async function attentionView(id) {
     ),
   );
 
-  return {
-    node: h(
+  const rootNode = h(
+    'div',
+    {},
+    h(
       'div',
-      {},
-      h(
-        'div',
-        { class: 'page-head' },
-        h('a', { href: attention.kind === 'takeaway' ? '#/llevar' : '#/mesas' }, 'Volver'),
-        h('h1', {}, attention.label),
-        h('span', { class: `badge ${statusClass}` }, statusLabel),
-        h('span', { class: 'muted small' }, `Atención #${attention.id} · abierta ${dateTime(attention.opened_at)}`),
-      ),
-      h(
-        'div',
-        { class: 'attention' },
-        h(
-          'section',
-          { class: 'panel' },
-          itemsByOrder.length === 0 && h('p', { class: 'empty' }, 'Todavía no hay pedidos.'),
-          itemsByOrder.map(({ order, units }) => [
-            h(
-              'div',
-              { class: 'order-head' },
-              h('span', { class: 'strong' }, `Pedido #${order.id}`),
-              h('span', {}, `${hour(order.received_at)} · ${order.created_by_name}`),
-              order.origin_attention_id !== attention.id && h('span', { class: 'badge neutral' }, `De atención #${order.origin_attention_id}`),
-              h('span', { class: 'spacer' }),
-              canEdit && can('item.void') && units.some((item) => item.status === 'active') &&
-                h('button', { class: 'compact danger', onclick: () => voidOrderDialog(order, units, attention) }, 'Anular todo el pedido'),
-            ),
-            units.map((item) => unitRow(item, attention, canEdit)),
-          ]),
-        ),
-        h('aside', { class: 'stack' }, summary, paymentsPanel),
-      ),
+      { class: 'page-head' },
+      h('a', { href: attention.kind === 'takeaway' ? '#/llevar' : '#/mesas' }, 'Volver'),
+      h('h1', {}, attention.label),
+      h('span', { class: `badge ${statusClass}` }, statusLabel),
+      timerBadge,
+      h('span', { class: 'muted small' }, `Atención #${attention.id} · abierta ${dateTime(attention.opened_at)}`),
     ),
+    h(
+      'div',
+      { class: 'attention' },
+      h(
+        'section',
+        { class: 'panel' },
+        itemsByOrder.length === 0 && h('p', { class: 'empty' }, 'Todavía no hay pedidos.'),
+        itemsByOrder.map(({ order, units }) => [
+          h(
+            'div',
+            { class: 'order-head' },
+            h('span', { class: 'strong' }, `Pedido #${order.id}`),
+            h('span', {}, `${hour(order.received_at)} · ${order.created_by_name}`),
+            order.origin_attention_id !== attention.id && h('span', { class: 'badge neutral' }, `De atención #${order.origin_attention_id}`),
+            h('span', { class: 'spacer' }),
+            canEdit && can('item.void') && units.some((item) => item.status === 'active') &&
+              h('button', { class: 'compact danger', onclick: () => voidOrderDialog(order, units, attention) }, 'Anular todo el pedido'),
+          ),
+          units.map((item) => unitRow(item, attention, canEdit)),
+        ]),
+      ),
+      h('aside', { class: 'stack' }, summary, paymentsPanel),
+    ),
+  );
+
+  if (active && timerBadge && !isServed) {
+    const interval = setInterval(() => {
+      if (!rootNode.isConnected) {
+        clearInterval(interval);
+        return;
+      }
+      const current = formatElapsed(timerStart);
+      if (!current) return;
+      const tone = current.totalSec >= 35 * 60 ? 'danger' : current.totalSec >= 20 * 60 ? 'warn' : 'accent';
+      timerBadge.className = `badge ${tone} num`;
+      timerBadge.textContent = `⏱ Tiempo: ${current.text}`;
+    }, 1000);
+  }
+
+  return {
+    node: rootNode,
+    afterRender: () => {
+      if (location.hash !== `#/atencion/${attention.id}/cobrar`) return;
+      history.replaceState(null, '', `#/atencion/${attention.id}`);
+      if (attention.kind !== 'takeaway' || !can('payment.register') || attention.items.some((item) => item.status === 'active' && item.destination !== 'takeaway')) return;
+      if (!canCharge) {
+        if (account.pendingPrices > 0) toast('Completa los precios pendientes para cobrar.', 'error');
+        return;
+      }
+      paymentDialog(attention);
+    },
   };
 }

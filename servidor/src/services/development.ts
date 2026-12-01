@@ -12,7 +12,7 @@ export function clearDevelopmentOrders(db: Db, actor: Actor) {
     // Los bloqueos del historial se suspenden y restauran dentro de la misma transacción.
     // Un fallo revierte tanto los datos como los triggers.
     const tables = [
-      'audit_log', 'print_attempts', 'print_jobs', 'sync_conflicts', 'refunds',
+      'audit_log', 'device_connection_events', 'print_attempts', 'print_jobs', 'sync_conflicts', 'refunds',
       'payment_items', 'payments', 'sales_ledger', 'item_extras', 'order_items',
       'orders', 'attention_tables', 'attentions', 'tip_shares', 'tip_distributions',
       'closure_reviews', 'cash_movements', 'business_days',
@@ -24,6 +24,8 @@ export function clearDevelopmentOrders(db: Db, actor: Actor) {
     for (const trigger of triggers) db.raw.exec(`DROP TRIGGER "${trigger.name.replaceAll('"', '""')}"`);
     for (const table of tables) db.raw.exec(`DELETE FROM ${table}`);
     for (const trigger of triggers) db.raw.exec(trigger.sql);
+    db.run('UPDATE devices SET online = 0, last_seen_at = NULL, last_ip = NULL, last_activity = NULL WHERE id <> 1');
+    db.run('UPDATE products SET stock = NULL, blocked = 0');
     audit(db, actor, 'development.cleared', {
       entity: 'development', after: { ordersDeleted: orders }, reason: 'Clear all del entorno de desarrollo',
     });

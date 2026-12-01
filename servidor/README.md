@@ -53,6 +53,8 @@ El botón y su ruta no están habilitados en el arranque normal. La limpieza se 
 | `PRINTER_KITCHEN_DRIVER` | hereda `PRINTER_DRIVER` | Controlador independiente para cocina |
 | `PRINTER_KITCHEN_NAME` | sin definir | Cola de Windows si cocina usa `windows` |
 
+Los teléfonos asignados a meseros se revocan automáticamente todos los días a las 19:30 según la hora local configurada en el PC. Para volver a usarlos, caja debe vincularlos nuevamente con su PIN. Si la central estaba apagada a esa hora, aplica el corte al iniciarse; los teléfonos autorizados después del corte permanecen vigentes hasta el siguiente.
+
 Sin impresoras configuradas, los trabajos quedan guardados y aparecen como incidencia.
 
 ## Impresora POS80 por USB en Windows
@@ -71,6 +73,10 @@ El primer comando imprime un ticket de diagnóstico sin registrar una venta. El 
 Los tickets usan ESC/POS raster, con 576 puntos de ancho para papel de 80 mm, avance y corte parcial; el encabezado fijo de cocina usa texto ESC/POS nativo. Las tildes y la ñ de los productos se dibujan en Windows, por lo que no dependen de la página de códigos de la impresora. El texto de productos y observaciones no se interpreta como órdenes de la impresora. Se requiere Windows PowerShell 5.1 y el servicio Cola de impresión; no hace falta instalar paquetes npm adicionales para el puente de impresión.
 
 El estado **Enviada** significa que Windows aceptó el trabajo, no confirma que haya salido papel. Si ocurre un fallo después de iniciar el envío, queda **Resultado incierto** y no se repite automáticamente. Revisar primero el papel y la cola de Windows desde Configuración > Impresoras y escáneres > POS80 USB. Si es necesario, usar la reimpresión como copia en **Pendientes**.
+
+Mientras un trabajo tenga resultado incierto, los trabajos posteriores destinados a la misma cola física esperan a que se revise y resuelva la incidencia. También esperan durante el intervalo de reintento de un fallo seguro. Si cocina y caja usan la misma cola de Windows, se conserva el orden entre ambos destinos.
+
+En **Pendientes → Prueba de impresión**, el cajero puede enviar un ticket de diagnóstico a cocina o caja sin registrar una venta. La respuesta indica que la prueba fue enviada, pero hay que confirmar en papel que la impresora la recibió. La acción queda registrada en la auditoría; no se reintenta automáticamente.
 
 `npm start` mantiene su configuración independiente: no carga `.env.dev`. Para usar esta impresora con datos reales, definir `PRINTER_CASHIER_DRIVER=windows` y `PRINTER_CASHIER_NAME=POS80 USB` en el entorno antes de iniciarlo.
 

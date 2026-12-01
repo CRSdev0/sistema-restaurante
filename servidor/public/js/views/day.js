@@ -383,8 +383,9 @@ export async function dayView() {
   }
 
   const [report, { pending }] = await Promise.all([api.get(`/days/${day.id}/report`), api.get('/day/pending')]);
-  const reviewedKeys = new Set(report.exceptions.reviews.at(-1) ? JSON.parse(report.exceptions.reviews.at(-1).pending_json).map((entry) => `${entry.type}:${entry.id}`) : []);
-  const unreviewed = pending.filter((entry) => !reviewedKeys.has(`${entry.type}:${entry.id}`));
+  const pendingKey = (entry) => `${entry.type}:${entry.id}:${entry.state ?? ''}:${entry.description}`;
+  const reviewedKeys = new Set(report.exceptions.reviews.at(-1) ? JSON.parse(report.exceptions.reviews.at(-1).pending_json).map(pendingKey) : []);
+  const unreviewed = pending.filter((entry) => !reviewedKeys.has(pendingKey(entry)));
   const { tips } = report;
 
   return {

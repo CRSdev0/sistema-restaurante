@@ -37,10 +37,14 @@ const orderSchema = z.object({
       z.object({
         productId: id.optional(),
         customName: text(100).optional(),
+        consomeOnly: z.boolean().optional(),
         quantity: z.number().int().min(1).max(99),
         destination: z.enum(['dine_in', 'takeaway']),
         starter: text(100).optional(),
+        consome: z.boolean().optional(),
         sides: z.array(text(100)).optional(),
+        spicy: z.enum(['Bajo', 'Medio', 'Alto']).optional(),
+        cookingLevel: z.enum(['Default', 'Rojo Ingles', 'Termino Medio', '3 Cuartos', 'Bien Cocido']).optional(),
         notes: text(500).optional(),
         extras: z.array(text(200)).max(10).optional(),
         seenPrice: money.optional(),
@@ -59,7 +63,7 @@ const localAddress = (address: string): boolean => {
   return parts[0] === 127 || parts[0] === 10 || (parts[0] === 192 && parts[1] === 168) || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31);
 };
 
-export type ServerOptions = { backupDir?: string; logger?: boolean; development?: boolean; https?: { key: Buffer; cert: Buffer }; mobileOnly?: boolean; mobileFingerprint?: string; mobilePort?: number };
+export type ServerOptions = { backupDir?: string; logger?: boolean; development?: boolean; https?: { key: Buffer; cert: Buffer }; mobileOnly?: boolean; mobileFingerprint?: string; mobilePort?: number; printTest?: (printer: printing.PhysicalPrinter) => Promise<void> };
 
 export function createServer(db: Db, options: ServerOptions = {}): FastifyInstance {
   const app: FastifyInstance = options.https
@@ -69,8 +73,8 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
   if (options.mobileOnly) app.addHook('onRequest', async (request) => {
     if (!localAddress(request.socket.remoteAddress ?? '')) throw new DomainError('FORBIDDEN', 'Solo se permite la red local', 403);
     const path = request.url.split('?')[0];
-    const allowed = (request.method === 'GET' && ['/api/health', '/api/mobile/cashiers', '/api/me', '/api/catalog', '/api/tables'].includes(path)) ||
-      (request.method === 'POST' && ['/api/mobile/pair', '/api/orders'].includes(path));
+    const allowed = (request.method === 'GET' && (['/api/health', '/api/mobile/cashiers', '/api/me', '/api/catalog', '/api/tables'].includes(path) || /^\/api\/attentions\/\d+$/.test(path))) ||
+      (request.method === 'POST' && (['/api/mobile/pair', '/api/mobile/ping', '/api/orders'].includes(path) || /^\/api\/attentions\/\d+\/prebill$/.test(path)));
     if (!allowed) throw new DomainError('FORBIDDEN', 'Ruta no disponible para teléfonos', 403);
   });
 
@@ -115,6 +119,22 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
     return header.slice(7);
   };
 
+  const clientIp = (request: FastifyRequest): string | null => {
+    const raw = request.socket.remoteAddress ?? '';
+    const ip = raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+    return ip || null;
+  };
+
+  const describeRequestActivity = (request: FastifyRequest): string | undefined => {
+    const path = request.url.split('?')[0];
+    if (request.method === 'GET' && path === '/api/tables') return 'Viendo mesas';
+    if (request.method === 'GET' && /^\/api\/attentions\/\d+$/.test(path)) return 'Revisando mesa';
+    if (request.method === 'GET' && path === '/api/catalog') return 'Actualizando catálogo';
+    if (request.method === 'POST' && path === '/api/orders') return 'Enviando pedido';
+    if (request.method === 'GET' && path === '/api/me') return 'Conectado';
+    return undefined;
+  };
+
   const authed =
     (handler: (actor: Actor, request: FastifyRequest) => unknown) =>
     async (request: FastifyRequest) => {
@@ -123,6 +143,9 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
         throw new DomainError('SECURE_CONNECTION_REQUIRED', 'El teléfono requiere una conexión segura', 403);
       }
       const actor = header?.startsWith('Device ') ? auth.authenticateWaiterDevice(db, header.slice(7)) : auth.authenticate(db, bearer(request));
+      if (actor.deviceId && actor.deviceId !== auth.LOCAL_DEVICE_ID && request.url.split('?')[0] !== '/api/mobile/ping') {
+        auth.recordDeviceActivity(db, actor.deviceId, clientIp(request), describeRequestActivity(request));
+      }
       const result = handler(actor, request);
       return result ?? { ok: true };
     };
@@ -205,6 +228,22 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
     return auth.updateUser(db, actor, paramId(request), body);
   }));
   app.get('/api/devices', authed((actor) => auth.listDevices(db, actor)));
+  app.get('/api/waiters/connections', authed((actor) => auth.listWaiterConnections(db, actor)));
+  app.get('/api/logs', authed((actor, request) => {
+    const { limit } = z.object({ limit: z.coerce.number().int().min(10).max(1000).optional() }).parse(request.query);
+    return auth.listSystemLogs(db, actor, limit ?? 250);
+  }));
+  app.post('/api/mobile/ping', authed((actor, request) => {
+    const body = z.object({ status: z.enum(['online', 'offline']).optional(), activity: text(120).optional() }).parse(request.body ?? {});
+    if (actor.deviceId && actor.deviceId !== auth.LOCAL_DEVICE_ID) {
+      if (body.status === 'offline') {
+        auth.recordDeviceOffline(db, actor.deviceId, clientIp(request), body.activity);
+      } else {
+        auth.recordDeviceActivity(db, actor.deviceId, clientIp(request), body.activity ?? 'En línea');
+      }
+    }
+    return { ok: true };
+  }));
   app.post('/api/devices', authed((actor, request) => {
     const body = z.object({ name: text(100), waiterUserId: id.optional() }).parse(request.body);
     return auth.authorizeDevice(db, actor, body.name, body.waiterUserId);
@@ -224,8 +263,10 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
         category: text(100),
         kind: z.enum(['colacion', 'carta', 'bebestible_especial', 'bebida', 'otro']),
         price: money,
+        takeawayPrice: money.nullable().optional(),
         defaultSides: z.array(text(100)).optional(),
         sidesChangeable: z.boolean().optional(),
+        spicyRequired: z.boolean().optional(),
       })
       .parse(request.body);
     return catalog.createProduct(db, actor, body);
@@ -236,12 +277,24 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
         name: text(100).optional(),
         category: text(100).optional(),
         price: money.optional(),
+        takeawayPrice: money.nullable().optional(),
         active: z.boolean().optional(),
         sidesChangeable: z.boolean().optional(),
+        spicyRequired: z.boolean().optional(),
       })
       .parse(request.body);
     return catalog.updateProduct(db, actor, paramId(request), body);
   }));
+  app.patch('/api/catalog/products/:id/stock', authed((actor, request) => {
+    const body = z
+      .object({
+        stock: z.number().int().min(0).max(10_000).nullable().optional(),
+        blocked: z.boolean().optional(),
+      })
+      .parse(request.body);
+    return catalog.updateProductStock(db, actor, paramId(request), body);
+  }));
+  app.post('/api/catalog/stock/reset', authed((actor) => catalog.resetAllStock(db, actor)));
 
   // Atenciones
   app.get('/api/attentions', authed(() => attentions.listActiveAttentions(db)));
@@ -262,6 +315,10 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
     return attentions.moveAttention(db, actor, paramId(request), body.fromTableId, body.toTableId);
   }));
   app.post('/api/attentions/:id/close', authed((actor, request) => attentions.closeAttention(db, actor, paramId(request))));
+  app.post('/api/attentions/:id/served', authed((actor, request) => {
+    const body = z.object({ served: z.boolean().optional() }).parse(request.body ?? {});
+    return attentions.markAttentionServed(db, actor, paramId(request), body.served ?? true);
+  }));
   app.post('/api/attentions/:id/cancel', authed((actor, request) =>
     attentions.cancelAttention(db, actor, paramId(request), z.object({ reason }).parse(request.body).reason),
   ));
@@ -269,12 +326,38 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
     const body = z.object({ itemIds: z.array(id).min(1).optional() }).parse(request.body ?? {});
     return printing.requestBill(db, actor, paramId(request), body.itemIds);
   }));
+  app.post('/api/attentions/:id/prebill', authed((actor, request) => printing.requestPreBill(db, actor, paramId(request))));
   app.get('/api/attentions/:id/equal-parts', authed((_actor, request) => {
     const { parts } = z.object({ parts: z.coerce.number().int().min(1).max(50) }).parse(request.query);
     return { parts: payments.equalParts(db, paramId(request), parts) };
   }));
 
   // Pedidos y consumos
+  app.post('/api/orders/empanadas-takeaway', authed((actor, request) => {
+    const body = z.object({ quantity: z.number().int().min(1).max(99), clientRequestId: text(100) }).parse(request.body);
+    auth.assertCan(db, actor, 'attention.open_takeaway');
+    auth.assertCan(db, actor, 'order.submit');
+    auth.assertCan(db, actor, 'attention.bill');
+    return db.tx(() => {
+      const previous = db.get('SELECT id, attention_id FROM orders WHERE client_request_id = ?', body.clientRequestId);
+      if (previous) {
+        const items = db.all('SELECT name, destination FROM order_items WHERE order_id = ?', previous.id);
+        const bill = db.get("SELECT id FROM print_jobs WHERE attention_id = ? AND kind = 'bill' AND is_copy = 0 ORDER BY id LIMIT 1", previous.attention_id);
+        if (items.length !== body.quantity || items.some((item) => item.name !== 'Empanada de Pino' || item.destination !== 'takeaway') || !bill) {
+          throw new DomainError('ORDER_ALREADY_RECORDED_DIFFERENT', 'Este intento ya registró otro pedido; revisa las atenciones para llevar.', 409);
+        }
+        return { attentionId: previous.attention_id, orderId: previous.id, billJobId: bill.id, duplicate: true };
+      }
+      const matches = db.all("SELECT id FROM products WHERE name = 'Empanada de Pino' COLLATE NOCASE AND active = 1");
+      if (matches.length !== 1) throw new DomainError('EMPANADA_NOT_AVAILABLE', 'Se necesita una única Empanada de Pino activa en el catálogo.', 409);
+      const attention = attentions.openAttention(db, actor, { kind: 'takeaway', label: 'Empanadas' });
+      const order = orders.submitOrder(db, actor, { clientRequestId: body.clientRequestId, attentionId: attention.id, lines: [{ productId: matches[0].id, quantity: body.quantity, destination: 'takeaway' }] });
+      if (order.status !== 'received') throw new DomainError('ORDER_NOT_RECEIVED', 'No se pudo registrar el pedido.', 409);
+      const bill = db.get("SELECT id FROM print_jobs WHERE attention_id = ? AND kind = 'bill' AND is_copy = 0 ORDER BY id LIMIT 1", attention.id);
+      if (!bill) throw new DomainError('BILL_NOT_CREATED', 'No se pudo generar la cuenta.', 409);
+      return { attentionId: attention.id, orderId: order.orderId, billJobId: bill.id, duplicate: false };
+    });
+  }));
   app.post('/api/orders', authed((actor, request) => orders.submitOrder(db, actor, orderSchema.parse(request.body))));
   app.post('/api/orders/:id/void', authed((actor, request) =>
     orders.voidOrder(db, actor, paramId(request), z.object({ reason }).parse(request.body).reason),
@@ -320,6 +403,7 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
   app.post('/api/payments', authed((actor, request) => {
     const body = z
       .object({
+        clientRequestId: text(100).optional(),
         attentionId: id,
         method,
         amountPaid: money.optional(),
@@ -344,8 +428,34 @@ export function createServer(db: Db, options: ServerOptions = {}): FastifyInstan
       .parse(request.body);
     return payments.registerCashMovement(db, actor, body);
   }));
+  app.get('/api/expenses', authed((actor) => payments.listExpenses(db, actor)));
+  app.post('/api/expenses', authed((actor, request) => {
+    const body = z.object({ name: text(500), amount: positiveMoney, clientRequestId: text(100) }).parse(request.body);
+    return payments.registerCashMovement(db, actor, { direction: 'out', kind: 'Gasto', amount: body.amount, reason: body.name, clientRequestId: body.clientRequestId });
+  }));
+  app.post('/api/expenses/:id/review', authed((actor, request) => payments.reviewExpense(db, actor, paramId(request))));
 
   // Impresión
+  app.post('/api/print-test', authed(async (actor, request) => {
+    auth.assertCan(db, actor, 'print.manage');
+    if (!LOOPBACK.has(request.socket.remoteAddress ?? '') || actor.deviceId !== auth.LOCAL_DEVICE_ID) {
+      throw new DomainError('FORBIDDEN', 'La prueba se realiza desde la caja local', 403);
+    }
+    if (!options.printTest) throw new DomainError('TEST_NOT_CONFIGURED', 'La prueba de impresión no está configurada', 503);
+    if (db.get("SELECT 1 FROM print_jobs WHERE status = 'processing' LIMIT 1")) {
+      throw new DomainError('PRINT_BUSY', 'Hay una impresión en curso; espera a que termine', 409);
+    }
+    const { printer } = z.object({ printer: z.enum(['cashier', 'kitchen']) }).parse(request.body);
+    try {
+      await options.printTest(printer);
+      auth.audit(db, actor, 'print.test', { entity: 'printer', after: { printer, result: 'sent' } });
+      return { ok: true, message: 'La impresora o Windows aceptó la prueba; comprueba si salió papel.' };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'No se pudo enviar la prueba';
+      auth.audit(db, actor, 'print.test', { entity: 'printer', after: { printer, result: 'error' }, reason: message });
+      throw new DomainError('PRINT_TEST_FAILED', message, 503);
+    }
+  }));
   app.get('/api/print-jobs', authed((actor, request) => {
     auth.assertCan(db, actor, 'print.manage');
     return printing.listPrintJobs(db, z.object({ status: z.string().optional() }).parse(request.query).status);

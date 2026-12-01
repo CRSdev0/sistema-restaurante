@@ -2,10 +2,10 @@ import { type Db, nowIso } from '../db/database.ts';
 import { DomainError, invalid, notFound } from '../errors.ts';
 import { formatPesos, splitTips } from '../domain/pricing.ts';
 import { type Actor, assertCan, audit } from './auth.ts';
-import { attentionLabel, computeAccount, requireOpenDay } from './attentions.ts';
-import type { Method } from './payments.ts';
+import { attentionLabel, computeAccount, computeConsomeSummary, requireOpenDay } from './attentions.ts';
+import { reviewExpense, type Method } from './payments.ts';
 
-export type PendingEntry = { type: string; id: number; description: string };
+export type PendingEntry = { type: string; id: number; description: string; state?: string };
 
 export function openDay(db: Db, actor: Actor, openingFloat: number): { id: number } {
   assertCan(db, actor, 'day.open');
@@ -42,47 +42,62 @@ export function listDays(db: Db, actor: Actor) {
 /** Todo lo que impide un cierre limpio. Sigue visible, sea del día que sea, hasta resolverse. */
 export function listPending(db: Db): PendingEntry[] {
   const pending: PendingEntry[] = [];
-  for (const row of db.all("SELECT id FROM attentions WHERE status IN ('open', 'bill_requested') ORDER BY id")) {
+  for (const expense of db.all("SELECT id, reason, amount FROM cash_movements WHERE requires_review = 1 AND reviewed_at IS NULL ORDER BY id")) {
+    pending.push({ type: 'expense_review', id: expense.id, state: `${expense.amount}:${expense.reason}`, description: `Gasto «${expense.reason}» por ${formatPesos(expense.amount)} pendiente de revisión del gerente` });
+  }
+  for (const row of db.all("SELECT id, status FROM attentions WHERE status IN ('open', 'bill_requested') ORDER BY id")) {
     const account = computeAccount(db, row.id);
     pending.push({
       type: 'open_attention',
       id: row.id,
+      state: `${row.status}:${account.charges}:${account.applied}:${account.refundsDone}:${account.balance}:${account.pendingPrices}`,
       description: `${attentionLabel(db, row.id)} sigue abierta, con saldo de ${formatPesos(account.balance)}`,
     });
+    const consome = computeConsomeSummary(db, row.id);
+    if (consome.excess > 0) {
+      pending.push({
+        type: 'consome_excess',
+        id: row.id,
+        state: `${consome.consomes}:${consome.dishes}`,
+        description: `Advertencia en ${attentionLabel(db, row.id)}: ${consome.consomes} consomés para ${consome.dishes} plato(s) en mesa (${consome.excess} de exceso, atención #${row.id})`,
+      });
+    }
   }
   for (const row of db.all("SELECT id, name, attention_id FROM order_items WHERE price IS NULL AND status = 'active' ORDER BY id")) {
-    pending.push({ type: 'item_price', id: row.id, description: `«${row.name}» sin precio (atención #${row.attention_id})` });
+    pending.push({ type: 'item_price', id: row.id, state: `${row.attention_id}:${row.name}`, description: `«${row.name}» sin precio (atención #${row.attention_id})` });
   }
   const extras = db.all(
     `SELECT e.id, e.description, i.attention_id FROM item_extras e JOIN order_items i ON i.id = e.item_id
      WHERE e.price IS NULL AND e.status = 'active' AND i.status = 'active' ORDER BY e.id`,
   );
   for (const row of extras) {
-    pending.push({ type: 'extra_price', id: row.id, description: `Añadido «${row.description}» sin precio (atención #${row.attention_id})` });
+    pending.push({ type: 'extra_price', id: row.id, state: `${row.attention_id}:${row.description}`, description: `Añadido «${row.description}» sin precio (atención #${row.attention_id})` });
   }
-  for (const row of db.all('SELECT id, name, attention_id FROM order_items WHERE price_review = 1 ORDER BY id')) {
-    pending.push({ type: 'price_review', id: row.id, description: `«${row.name}» cambió de precio durante una desconexión (atención #${row.attention_id})` });
+  for (const row of db.all('SELECT id, name, attention_id, price, seen_price FROM order_items WHERE price_review = 1 ORDER BY id')) {
+    pending.push({ type: 'price_review', id: row.id, state: `${row.attention_id}:${row.price}:${row.seen_price}`, description: `«${row.name}» cambió de precio durante una desconexión (atención #${row.attention_id})` });
   }
-  for (const row of db.all("SELECT id, amount, attention_id FROM refunds WHERE status = 'pending' ORDER BY id")) {
-    pending.push({ type: 'refund', id: row.id, description: `Devolución pendiente de ${formatPesos(row.amount)} (atención #${row.attention_id})` });
+  for (const row of db.all("SELECT id, amount, method, attention_id FROM refunds WHERE status = 'pending' ORDER BY id")) {
+    pending.push({ type: 'refund', id: row.id, state: `${row.attention_id}:${row.amount}:${row.method}`, description: `Devolución pendiente de ${formatPesos(row.amount)} (atención #${row.attention_id})` });
   }
   for (const row of db.all('SELECT id FROM attentions WHERE settlement_pending = 1 ORDER BY id')) {
+    const account = computeAccount(db, row.id);
     pending.push({
       type: 'settlement',
       id: row.id,
-      description: `Atención #${row.id} cerrada con saldo de ${formatPesos(computeAccount(db, row.id).balance)} por una corrección`,
+      state: `${account.charges}:${account.applied}:${account.refundsDone}:${account.balance}`,
+      description: `Atención #${row.id} cerrada con saldo de ${formatPesos(account.balance)} por una corrección`,
     });
   }
-  for (const row of db.all("SELECT id, destination, status FROM print_jobs WHERE status IN ('error', 'uncertain') ORDER BY id")) {
-    pending.push({ type: 'print', id: row.id, description: `Impresión #${row.id} (${row.destination}) con resultado ${row.status}` });
+  for (const row of db.all("SELECT id, destination, status, updated_at FROM print_jobs WHERE status IN ('error', 'uncertain') ORDER BY id")) {
+    pending.push({ type: 'print', id: row.id, state: `${row.destination}:${row.status}:${row.updated_at}`, description: `Impresión #${row.id} (${row.destination}) con resultado ${row.status}` });
   }
   for (const row of db.all("SELECT id, detail FROM sync_conflicts WHERE status = 'open' ORDER BY id")) {
-    pending.push({ type: 'sync_conflict', id: row.id, description: row.detail });
+    pending.push({ type: 'sync_conflict', id: row.id, state: row.detail, description: row.detail });
   }
   return pending;
 }
 
-const pendingKey = (entry: PendingEntry): string => `${entry.type}:${entry.id}`;
+const pendingKey = (entry: PendingEntry): string => `${entry.type}:${entry.id}:${entry.state ?? ''}:${entry.description}`;
 
 /** El administrador o gerente revisa con su PIN y autoriza que los pendientes pasen al día siguiente. */
 export function reviewPending(db: Db, actor: Actor, reason: string): { id: number; pending: PendingEntry[] } {
@@ -90,6 +105,7 @@ export function reviewPending(db: Db, actor: Actor, reason: string): { id: numbe
   return db.tx(() => {
     const day = requireOpenDay(db);
     const pending = listPending(db);
+    for (const entry of pending.filter((item) => item.type === 'expense_review')) reviewExpense(db, actor, entry.id, reason);
     const id = db.run(
       'INSERT INTO closure_reviews (business_day_id, reviewed_by, reason, pending_json, created_at) VALUES (?, ?, ?, ?, ?)',
       day.id,

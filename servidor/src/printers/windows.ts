@@ -21,15 +21,22 @@ export function ticketLines(text: string, columns = 48): string[] {
 /** Windows recibe un ticket raster ESC/POS: tildes y ñ no dependen de la página de códigos. */
 export function windowsPrinter(printerName: string, fontScale = 1): PrinterDriver {
   return {
+    queueKey: `windows:${printerName.trim().toLocaleLowerCase('en-US')}`,
     async send(text) {
       if (process.platform !== 'win32') throw new PrinterError('La impresión USB de Windows requiere Windows', true);
       if (!printerName.trim()) throw new PrinterError('Falta el nombre de la impresora de Windows', true);
       if (!Number.isFinite(fontScale) || fontScale < 0.5 || fontScale > 4) throw new PrinterError('Tamaño de letra inválido', true);
-      const lines = ticketLines(text, Math.floor(48 / fontScale));
-      // Solo el encabezado generado por el sistema usa letra doble; también en copias.
+      const rawHeader = text.replace(/^\*\*\* COPIA \*\*\*\r?\n/, '').split(/\r?\n/, 1)[0]?.trim() ?? '';
+      const isBarTicket = rawHeader === '*** BARMAN ***';
+      const effectiveScale = isBarTicket ? Math.max(fontScale, 2) : fontScale;
+      const lines = ticketLines(text, Math.floor(48 / effectiveScale));
+      // Encabezados del sistema y título de Emma Restaurant usan letra doble; también en copias.
       const headerIndex = lines[0] === '*** COPIA ***' ? 1 : 0;
-      const largeLines = ['COMANDA COCINA', 'COMANDA DE COCINA'].includes(lines[headerIndex]) ? [headerIndex] : [];
-      const input = JSON.stringify({ printerName, fontScale, lines, largeLines });
+      const largeLines: number[] = [];
+      if (['COMANDA COCINA', 'COMANDA DE COCINA', '*** BARMAN ***', 'EMMA RESTAURANT', 'CUENTA CLIENTE', 'CUENTA COMERCIO'].includes(lines[headerIndex])) {
+        largeLines.push(headerIndex);
+      }
+      const input = JSON.stringify({ printerName, fontScale: effectiveScale, lines, largeLines });
       await new Promise<void>((resolve, reject) => {
         const child = spawn('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', HELPER], {
           windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],

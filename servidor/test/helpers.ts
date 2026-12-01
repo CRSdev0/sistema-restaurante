@@ -28,7 +28,7 @@ export function setup(options: { openDay?: boolean } = {}) {
 
   const products = {
     carne: product('Carne al jugo', 'carta', 8000),
-    fijo: product('Lomo a lo pobre', 'carta', 10000, ['Papas fritas', 'Arroz'], false),
+    fijo: product('Plato fijo', 'carta', 10000, ['Papas fritas', 'Arroz'], false),
     colacion: product('Colación del día', 'colacion', 5000),
     sour: product('Pisco sour', 'bebestible_especial', 4000),
     lata: product('Bebida en lata', 'bebida', 1500),

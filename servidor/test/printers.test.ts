@@ -84,6 +84,29 @@ test('Cada impresora tiene configuración propia; cocina no cambia al conectar c
   }
 });
 
+test('La espera de reintento y los resultados inciertos bloquean ambas salidas si comparten impresora', async () => {
+  const { db, cashier, products } = setup();
+  try {
+    const result = submitOrder(db, cashier, { tableId: 1, lines: [
+      { productId: products.carne, quantity: 1, destination: 'dine_in' },
+      { productId: products.sour, quantity: 1, destination: 'dine_in' },
+    ] });
+    assert.ok('orderId' in result);
+    const sent: string[] = [];
+    const shared = { queueKey: 'same', send: async (payload: string) => { sent.push(payload); throw new PrinterError('Sin papel', true); } };
+    await processPrintQueue(db, { kitchen: shared, cashier: shared });
+    assert.equal(sent.length, 1);
+    await processPrintQueue(db, { kitchen: shared, cashier: shared });
+    assert.equal(sent.length, 1, 'no debe adelantarse el trabajo posterior durante la espera');
+    db.run("UPDATE print_jobs SET status='uncertain', retryable=0 WHERE id=(SELECT MIN(id) FROM print_jobs)");
+    await processPrintQueue(db, { kitchen: shared, cashier: shared });
+    assert.equal(sent.length, 1, 'un resultado incierto requiere revisión antes de continuar');
+    db.run("UPDATE print_jobs SET status='resolved' WHERE status='uncertain'");
+    await processPrintQueue(db, { kitchen: shared, cashier: shared });
+    assert.equal(sent.length, 2);
+  } finally { db.close(); }
+});
+
 test('Cola: cocina, barman y cuenta respetan la configuración de impresoras', async () => {
   const { db, cashier, products } = setup();
   const directory = mkdtempSync(join(tmpdir(), 'restaurante-destinos-'));
@@ -101,11 +124,14 @@ test('Cola: cocina, barman y cuenta respetan la configuración de impresoras', a
     const kitchen = readFileSync(join(directory, 'impresora-cocina.txt'), 'utf8');
     const cashierText = readFileSync(join(directory, 'impresora-caja.txt'), 'utf8');
     assert.match(kitchen, /Carne al jugo/);
-    assert.doesNotMatch(kitchen, /Pisco sour|Total sin propina/);
+    assert.match(kitchen, /Pisco sour/);
+    assert.doesNotMatch(kitchen, /Total sin propina/);
     assert.match(cashierText, /BARMAN/);
     assert.match(cashierText, /Pisco sour/);
+    assert.match(cashierText, /CUENTA CLIENTE/);
+    assert.match(cashierText, /CUENTA COMERCIO/);
     assert.match(cashierText, /Total sin propina/);
-    assert.equal(db.get("SELECT COUNT(*) AS n FROM print_jobs WHERE status = 'sent'").n, 3);
+    assert.equal(db.get("SELECT COUNT(*) AS n FROM print_jobs WHERE status = 'sent'").n, 4);
   } finally {
     db.close();
     rmSync(directory, { recursive: true, force: true });

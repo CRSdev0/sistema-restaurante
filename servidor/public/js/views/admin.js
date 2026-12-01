@@ -1,5 +1,5 @@
 import { api, can } from '../api.js';
-import { dateTime, formDialog, h, infoDialog, pesos, ROLES, toast } from '../dom.js';
+import { dateTime, formDialog, h, infoDialog, openDialog, pesos, ROLES, toast } from '../dom.js';
 
 const refresh = () => window.dispatchEvent(new Event('caja:refresh'));
 
@@ -21,10 +21,13 @@ function productDialog(catalog, product) {
       { name: 'category', label: 'Categoría', required: true, value: product?.category, maxlength: 100, suggestions: [...new Set(catalog.products.map((item) => item.category))] },
       !product && { name: 'kind', label: 'Tipo', type: 'select', value: 'carta', options: Object.entries(KINDS).map(([value, label]) => ({ value, label })) },
       { name: 'price', label: 'Precio', type: 'money', required: true, value: product?.price },
+      { name: 'takeawayPrice', label: 'Precio para llevar (opcional)', type: 'money', value: product?.takeaway_price, hint: 'Vacío usa el precio habitual.' },
       !product && { name: 'defaultSides', label: 'Acompañamientos predefinidos', hint: `Separados por coma. Opciones: ${sideNames}.`, maxlength: 200 },
       { name: 'sidesChangeable', label: 'Los acompañamientos se pueden cambiar', type: 'checkbox', value: product ? product.sides_changeable === 1 : true },
+      { name: 'spicyRequired', label: 'Exige elegir nivel de picante (Bajo, Medio, Alto)', type: 'checkbox', value: product ? product.spicy_required === 1 : false },
     ].filter(Boolean),
     onSubmit: async ({ defaultSides, ...values }) => {
+      values.takeawayPrice = values.takeawayPrice ?? null;
       if (product) {
         await api.patch(`/catalog/products/${product.id}`, values);
       } else {
@@ -81,7 +84,13 @@ export async function catalogView() {
                       h('td', { class: product.active ? 'strong' : 'struck' }, product.name, !product.active && h('span', { class: 'badge neutral', style: 'margin-left:6px' }, 'Retirado')),
                       h('td', {}, product.category),
                       h('td', {}, OUTPUT[product.print_destination]),
-                      h('td', { class: 'small' }, product.default_sides.join(' + '), product.default_sides.length > 0 && !product.sides_changeable && h('span', { class: 'muted' }, ' (fijos)')),
+                      h(
+                        'td',
+                        { class: 'small' },
+                        product.default_sides.join(' + '),
+                        product.default_sides.length > 0 && !product.sides_changeable && h('span', { class: 'muted' }, ' (fijos)'),
+                        product.spicy_required === 1 && h('span', { class: 'muted' }, `${product.default_sides.length > 0 ? ' · ' : ''}Picante: Bajo/Medio/Alto`),
+                      ),
                       h('td', { class: 'num' }, pesos(product.price)),
                       h(
                         'td',
@@ -137,34 +146,148 @@ async function setUserActive(user, active) {
   }
 }
 
-function deviceDialog(users) {
-  return formDialog({
-    title: 'Autorizar teléfono',
-    fields: [
-      { name: 'name', label: 'Nombre del teléfono', required: true, maxlength: 100 },
-      { name: 'waiterUserId', label: 'Mesero asignado (opcional)', type: 'select', numeric: true,
-        options: [{ value: '', label: 'Sin asignar' }, ...users.filter((user) => user.active && user.role === 'waiter').map((user) => ({ value: user.id, label: user.name }))] },
-    ],
-    submit: 'Autorizar',
-    onSubmit: async ({ name, waiterUserId }) => {
-      const { token } = await api.post('/devices', { name, ...(waiterUserId ? { waiterUserId } : {}) });
-      refresh();
-      setTimeout(() => {
-        infoDialog(
-          'Código de autorización',
-          h(
-            'div',
-            { class: 'stack' },
-            h('div', { class: 'notice' }, 'Se muestra una sola vez. Ingrésalo en la app del teléfono.'),
-            h('pre', { class: 'ticket-text' }, token),
-          ),
-        );
-      });
+export function waiterAvatarNode(name, size = 34) {
+  const norm = String(name ?? '').trim().toLowerCase();
+  const src =
+    norm === 'francisco' || norm.startsWith('francisco ')
+      ? '/img/francisco.png'
+      : norm === 'jorge' || norm.startsWith('jorge ')
+        ? '/img/jorge.png'
+        : null;
+  if (src) {
+    return h('img', {
+      src,
+      alt: name,
+      width: size,
+      height: size,
+      style: `width:${size}px;height:${size}px;border-radius:50%;object-fit:cover;flex-shrink:0`,
+    });
+  }
+  const initial = String(name ?? 'M').trim().charAt(0).toUpperCase() || 'M';
+  return h(
+    'span',
+    {
+      style: `display:inline-flex;align-items:center;justify-content:center;width:${size}px;height:${size}px;border-radius:50%;background:#b91c1c;color:#fff;font-weight:700;font-size:${Math.round(size * 0.42)}px;flex-shrink:0`,
     },
+    initial,
+  );
+}
+
+export function deviceDialog(users) {
+  return openDialog((close) => {
+    let selectedChoice = 'Francisco';
+    const customInput = h('input', {
+      type: 'text',
+      placeholder: 'Escribe el nombre a mano…',
+      maxlength: 100,
+    });
+    const customFieldWrap = h(
+      'label',
+      { class: 'field', hidden: true },
+      h('span', { class: 'field-label' }, 'Nombre del mesero / teléfono'),
+      customInput,
+    );
+    const errorEl = h('div', { class: 'notice danger', hidden: true });
+    const selectorWrap = h('div', { class: 'row', style: 'gap:10px;margin:6px 0' });
+
+    function rebuildSelector() {
+      const options = [
+        { key: 'Francisco', label: 'Francisco', avatar: true },
+        { key: 'Jorge', label: 'Jorge', avatar: true },
+        { key: 'CUSTOM', label: 'Agregar', avatar: false },
+      ];
+      selectorWrap.replaceChildren(
+        ...options.map((opt) => {
+          const active = selectedChoice === opt.key;
+          return h(
+            'button',
+            {
+              type: 'button',
+              class: active ? 'primary' : '',
+              style: 'flex:1;display:flex;flex-direction:column;align-items:center;gap:6px;padding:12px 8px',
+              onclick: () => {
+                selectedChoice = opt.key;
+                customFieldWrap.hidden = opt.key !== 'CUSTOM';
+                if (opt.key === 'CUSTOM') customInput.focus();
+                rebuildSelector();
+              },
+            },
+            opt.avatar
+              ? waiterAvatarNode(opt.label, 48)
+              : h(
+                  'span',
+                  {
+                    style:
+                      'display:inline-flex;align-items:center;justify-content:center;width:48px;height:48px;border-radius:50%;background:#e2e8f0;color:#1e293b;font-size:22px;font-weight:700',
+                  },
+                  '＋',
+                ),
+            h('span', { class: 'strong' }, active ? `✔ ${opt.label}` : opt.label),
+          );
+        }),
+      );
+    }
+
+    rebuildSelector();
+
+    const submit = async (event) => {
+      event.preventDefault();
+      const name = (selectedChoice === 'CUSTOM' ? customInput.value : selectedChoice).trim();
+      if (!name) {
+        errorEl.textContent = 'Ingresa un nombre para el teléfono / mesero';
+        errorEl.hidden = false;
+        return;
+      }
+      try {
+        let waiterUser = users?.find(
+          (u) => u.active && u.role === 'waiter' && u.name.trim().toLowerCase() === name.toLowerCase(),
+        );
+        if (!waiterUser && can('users.manage')) {
+          const created = await api.post('/users', { name, role: 'waiter' });
+          waiterUser = { id: created.id, name };
+        }
+        const { token } = await api.post('/devices', {
+          name,
+          ...(waiterUser ? { waiterUserId: waiterUser.id } : {}),
+        });
+        close(true);
+        refresh();
+        setTimeout(() => {
+          infoDialog(
+            'Código de autorización',
+            h(
+              'div',
+              { class: 'stack' },
+              h('div', { class: 'notice' }, 'Se muestra una sola vez. Ingrésalo en la app del teléfono.'),
+              h('pre', { class: 'ticket-text' }, token),
+            ),
+          );
+        });
+      } catch (error) {
+        errorEl.textContent = error.message;
+        errorEl.hidden = false;
+      }
+    };
+
+    return h(
+      'form',
+      { class: 'stack', onsubmit: submit },
+      h('h2', {}, 'Autorizar teléfono'),
+      h('div', { class: 'field-label' }, 'Selecciona el nombre del mesero'),
+      selectorWrap,
+      customFieldWrap,
+      errorEl,
+      h(
+        'div',
+        { class: 'dialog-actions' },
+        h('button', { type: 'button', onclick: () => close(false) }, 'Cancelar'),
+        h('button', { type: 'submit', class: 'primary' }, 'Autorizar'),
+      ),
+    );
   });
 }
 
-async function revokeDevice(device) {
+export async function revokeDevice(device) {
   try {
     await api.post(`/devices/${device.id}/revoke`);
     toast('Teléfono revocado');

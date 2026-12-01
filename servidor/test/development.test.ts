@@ -10,6 +10,18 @@ import { distributeTips, deliverTip, reviewPending, closeDay, openDay } from '..
 import { requestBill, reprintJob } from '../src/services/printing.ts';
 import { setup } from './helpers.ts';
 
+test('Los eventos nuevos no reutilizan identificadores después de Clear all', () => {
+  const { db, cashier, waiter } = setup();
+  try {
+    const insert = () => db.run(`INSERT INTO device_connection_events (device_id, name, event, created_at)
+      VALUES (?, 'Teléfono', 'connected', '2026-11-08T12:00:00.000Z')`, waiter.deviceId!);
+    const oldId = insert();
+    clearDevelopmentOrders(db, cashier);
+    const newId = insert();
+    assert.ok(newId > oldId);
+  } finally { db.close(); }
+});
+
 test('Clear all: borra operaciones relacionadas, conserva configuración y permite empezar de cero', async () => {
   const { db, cashier, admin, waiter, products } = setup();
   const app = createServer(db, { development: true });

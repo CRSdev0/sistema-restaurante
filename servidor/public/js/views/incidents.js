@@ -14,7 +14,22 @@ const JOB_STATUS = {
   resolved: ['Resuelta', 'neutral'],
 };
 // Lo que se abre directamente desde la lista de pendientes.
-const ATTENTION_TYPES = new Set(['open_attention', 'settlement']);
+const ATTENTION_TYPES = new Set(['open_attention', 'settlement', 'consome_excess']);
+
+function testPrint() {
+  return formDialog({
+    title: 'Prueba de impresión',
+    intro: h('p', { class: 'muted small' }, 'Envía un ticket de prueba, sin registrar una venta. Si Windows lo acepta, revisa si salió papel.'),
+    submit: 'Enviar prueba',
+    fields: [{ name: 'printer', label: 'Impresora', type: 'select', value: 'cashier', options: [
+      { value: 'cashier', label: 'Caja y barman' }, { value: 'kitchen', label: 'Cocina' },
+    ] }],
+    onSubmit: async (values) => {
+      const result = await api.post('/print-test', values);
+      toast(result.message);
+    },
+  });
+}
 
 async function pendingRow(entry) {
   const attentionId = ATTENTION_TYPES.has(entry.type) ? entry.id : Number(/atención #(\d+)/.exec(entry.description)?.[1]);
@@ -22,7 +37,7 @@ async function pendingRow(entry) {
     'div',
     { class: 'split-line', style: 'padding:6px 0;border-top:1px solid #eee9e0' },
     h('span', {}, entry.description),
-    attentionId ? h('a', { href: `#/atencion/${attentionId}` }, 'Abrir') : null,
+    attentionId ? h('a', { href: `#/atencion/${attentionId}` }, 'Abrir') : entry.type === 'expense_review' ? h('a', { href: '#/gastos' }, 'Revisar') : null,
   );
 }
 
@@ -146,7 +161,8 @@ export async function incidentsView() {
     node: h(
       'div',
       { class: 'stack' },
-      h('div', { class: 'page-head', style: 'margin-bottom:0' }, h('h1', {}, 'Pendientes')),
+      h('div', { class: 'page-head', style: 'margin-bottom:0' }, h('h1', {}, 'Pendientes'), h('span', { class: 'spacer' }),
+        can('print.manage') && h('button', { onclick: testPrint }, 'Prueba de impresión')),
       h(
         'section',
         { class: 'panel' },

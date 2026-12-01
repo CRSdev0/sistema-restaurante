@@ -7,9 +7,11 @@ const MIGRATIONS_DIR = new URL('./migrations/', import.meta.url);
 
 export class Db {
   raw: DatabaseSync;
+  readonly path: string;
   #depth = 0;
 
   constructor(path: string) {
+    this.path = path;
     this.raw = new DatabaseSync(path);
     this.raw.exec('PRAGMA foreign_keys = ON');
     this.raw.exec('PRAGMA busy_timeout = 5000');

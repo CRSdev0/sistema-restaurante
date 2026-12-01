@@ -103,7 +103,9 @@ Programa Restaurante/
     │   │   ├── database.ts       # Db, transacciones y migraciones
     │   │   └── migrations/
     │   │       ├── 001_inicial.sql
-    │   │       └── 002_dispositivo_mesero.sql
+    │   │       ├── 002_dispositivo_mesero.sql
+    │   │       ├── 003_pago_idempotente.sql
+    │   │       └── 004_catalogo_y_picante.sql
     │   ├── mobile-tls.ts         # Identidad TLS persistente para teléfonos
     │   ├── mobile-qr.ts          # Código de conexión sin secretos
     │   ├── domain/
@@ -478,13 +480,12 @@ Al cambiar reglas de dinero, estados, permisos, esquema o impresión, agregar un
 
 ## 15. Problemas conocidos y trabajo pendiente
 
-Estos puntos no deben confundirse con funcionalidades ya resueltas:
+Estos puntos siguen pendientes de definición o implementación:
 
-1. **Pagos parciales sin idempotencia:** repetir una solicitud puede registrar dos abonos si la primera respuesta se perdió. Los pagos no tienen un identificador equivalente al del pedido.
-2. **Pedido editado después de un envío incierto:** `compose.js` conserva el identificador y permite editar. El servidor devuelve `duplicate` por ID sin comparar el contenido. Si el primer envío se guardó, los cambios pueden no incorporarse.
-3. **Propinas posteriores a una entrega:** hay un reparto por jornada. Si ya se entregó una parte, no puede rehacerse; faltan repartos complementarios para propinas que llegan después.
-4. **Revisión de cierre basada solo en tipo/ID:** si cambia el saldo de una atención ya revisada, la autorización no se invalida. Falta vincularla a la versión o contenido revisado.
-5. **Menú Android:** siguen las diferencias de detalle de atención y configuración de bebidas descritas en la sección 9.
+1. **Propinas posteriores a una entrega:** hay un reparto por jornada. Si ya se entregó una parte, no puede rehacerse; faltan repartos complementarios para propinas que llegan después.
+2. **Menú Android:** siguen las diferencias de detalle de atención y configuración de bebidas descritas en la sección 9.
+
+Ya quedaron resueltos la idempotencia de pagos mediante `clientRequestId` (`003_pago_idempotente.sql`), la protección ante pedidos modificados tras un envío incierto y la invalidación de revisiones de cierre cuando cambia el saldo o estado de un pendiente.
 
 Además siguen pendientes la impresora independiente de cocina, respaldos en nube, catálogo definitivo, firma de distribución de la APK y varias decisiones expresadas en la sección 19 de `LOGICA_DEL_SISTEMA.md`.
 

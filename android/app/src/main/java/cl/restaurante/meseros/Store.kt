@@ -17,7 +17,13 @@ class Store(val context: Context) : SQLiteOpenHelper(context, "meseros.db", null
     override fun onCreate(db: SQLiteDatabase) { db.execSQL("CREATE TABLE queue (id TEXT PRIMARY KEY, payload TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL, created TEXT NOT NULL)") }
     override fun onUpgrade(db: SQLiteDatabase, old: Int, new: Int) = Unit
     fun saveOrder(id: String, payload: JSONObject) {
-        writableDatabase.execSQL("INSERT INTO queue VALUES (?, ?, 'pending', 'Guardado en el teléfono; aún no recibido', ?)", arrayOf(id, payload.toString(), payload.getString("clientCreatedAt")))
+        writableDatabase.execSQL("INSERT OR REPLACE INTO queue VALUES (?, ?, 'pending', 'Guardado en el teléfono; aún no recibido', ?)", arrayOf(id, payload.toString(), payload.getString("clientCreatedAt")))
+    }
+    fun saveOrderWithState(id: String, payload: JSONObject, state: String, detail: String) {
+        writableDatabase.execSQL("INSERT OR REPLACE INTO queue VALUES (?, ?, ?, ?, ?)", arrayOf(id, payload.toString(), state, detail, payload.getString("clientCreatedAt")))
+    }
+    fun removeOrder(id: String) {
+        writableDatabase.execSQL("DELETE FROM queue WHERE id=?", arrayOf(id))
     }
     fun queued(): List<JSONObject> {
         val rows = mutableListOf<JSONObject>()
@@ -40,8 +46,12 @@ class Store(val context: Context) : SQLiteOpenHelper(context, "meseros.db", null
     }
     fun saveToken(token: String) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.ENCRYPT_MODE, key())
-        prefs.edit().putString("token", Base64.encodeToString(cipher.iv + cipher.doFinal(token.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)).apply()
+        prefs.edit().putString("token", Base64.encodeToString(cipher.iv + cipher.doFinal(token.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)).putBoolean("revoked", false).commit()
     }
+    fun clearToken(revoked: Boolean = true) {
+        prefs.edit().remove("token").putBoolean("revoked", revoked).commit()
+    }
+    fun isRevoked(): Boolean = prefs.getBoolean("revoked", false)
     fun token(): String? {
         val encoded = prefs.getString("token", null) ?: return null
         return try { val bytes = Base64.decode(encoded, Base64.NO_WRAP); val cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12))); String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8) } catch (_: Exception) { null }

@@ -7,6 +7,7 @@ import { computeAccount, isActive, refreshSettlement, requireAttention, requireO
 export type Method = 'cash' | 'card' | 'transfer';
 
 export type PaymentInput = {
+  clientRequestId?: string;
   attentionId: number;
   method: Method;
   /** Tarjeta o transferencia: importe total recibido, incluida la propina. */
@@ -58,6 +59,32 @@ function paidAmount(input: PaymentInput): number {
 export function registerPayment(db: Db, actor: Actor, input: PaymentInput) {
   assertCan(db, actor, 'payment.register');
   return db.tx(() => {
+    if (input.clientRequestId) {
+      const previous = db.get('SELECT * FROM payments WHERE client_request_id = ?', input.clientRequestId);
+      if (previous) {
+        const previousPaid = previous.applied_amount + previous.tip_amount;
+        if (
+          (previous.attention_id !== input.attentionId && previous.origin_attention_id !== input.attentionId) ||
+          previous.method !== input.method ||
+          paidAmount(input) !== previousPaid
+        ) {
+          throw new DomainError(
+            'PAYMENT_REQUEST_CONFLICT',
+            'Ese identificador de cobro ya fue utilizado con otros datos de pago',
+            409,
+          );
+        }
+        const after = computeAccount(db, previous.attention_id);
+        return {
+          id: previous.id,
+          paid: previousPaid,
+          applied: previous.applied_amount,
+          tip: previous.tip_amount,
+          balance: after.balance,
+          duplicate: true,
+        };
+      }
+    }
     const day = requireOpenDay(db);
     const attention = requireAttention(db, input.attentionId);
     // Una atención cerrada solo vuelve a cobrarse si una corrección le dejó saldo.
@@ -91,6 +118,9 @@ export function registerPayment(db: Db, actor: Actor, input: PaymentInput) {
     if (due > account.balance) {
       throw new DomainError('OVERCHARGE', 'No se puede cobrar más que el saldo de la cuenta', 409, account);
     }
+    if (attention.kind === 'takeaway' && due !== account.balance) {
+      throw invalid('TAKEAWAY_FULL_PAYMENT_REQUIRED', 'Los pedidos para llevar se cobran por el saldo completo.');
+    }
 
     // Entregar un billete mayor no convierte la diferencia en propina: caja debe indicar el vuelto,
     // aunque sea $0 porque el cliente dejó la diferencia.
@@ -99,13 +129,21 @@ export function registerPayment(db: Db, actor: Actor, input: PaymentInput) {
     }
     const paid = paidAmount(input);
     if (paid <= 0) throw invalid('INVALID_AMOUNT', 'El importe recibido debe ser mayor que cero');
+    if (attention.kind === 'takeaway' && paid > due) {
+      throw invalid('TAKEAWAY_NO_TIP', input.method === 'cash'
+        ? 'Los pedidos para llevar no llevan propina; ajusta el vuelto para no exceder el importe.'
+        : 'Los pedidos para llevar no llevan propina; el importe no puede superar lo cobrado.');
+    }
+    if (attention.kind === 'takeaway' && paid < due) {
+      throw invalid('TAKEAWAY_FULL_PAYMENT_REQUIRED', 'Los pedidos para llevar se cobran por el saldo completo.');
+    }
     if (input.itemIds && paid < due) throw invalid('PARTIAL_SELECTION', 'El pago no cubre las unidades seleccionadas');
     const { applied, tip } = splitPayment(paid, due);
 
     const id = db.run(
       `INSERT INTO payments (attention_id, origin_attention_id, business_day_id, method, applied_amount, tip_amount,
-         cash_tendered, change_given, created_by, device_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         cash_tendered, change_given, client_request_id, created_by, device_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       input.attentionId,
       input.attentionId,
       day.id,
@@ -114,6 +152,7 @@ export function registerPayment(db: Db, actor: Actor, input: PaymentInput) {
       tip,
       input.method === 'cash' ? input.cashTendered! : null,
       input.method === 'cash' ? (input.changeGiven ?? 0) : null,
+      input.clientRequestId ?? null,
       actor.userId,
       actor.deviceId,
       nowIso(),
@@ -127,9 +166,9 @@ export function registerPayment(db: Db, actor: Actor, input: PaymentInput) {
       entity: 'payment',
       entityId: id,
       attentionId: input.attentionId,
-      after: { method: input.method, paid, applied, tip, balance: after.balance },
+      after: { clientRequestId: input.clientRequestId ?? null, method: input.method, paid, applied, tip, balance: after.balance },
     });
-    return { id, paid, applied, tip, balance: after.balance };
+    return { id, paid, applied, tip, balance: after.balance, duplicate: false };
   });
 }
 
@@ -236,13 +275,22 @@ export function completeRefund(db: Db, actor: Actor, refundId: number): void {
 export function registerCashMovement(
   db: Db,
   actor: Actor,
-  input: { direction: 'in' | 'out'; kind: string; amount: number; reason: string },
+  input: { direction: 'in' | 'out'; kind: string; amount: number; reason: string; clientRequestId?: string },
 ): { id: number } {
   assertCan(db, actor, 'cash.movement');
   return db.tx(() => {
+    if (input.clientRequestId) {
+      const existing = db.get('SELECT * FROM cash_movements WHERE client_request_id = ?', input.clientRequestId);
+      if (existing) {
+        if (existing.created_by !== actor.userId || existing.direction !== input.direction || existing.kind !== input.kind || existing.amount !== input.amount || existing.reason !== input.reason) {
+          throw new DomainError('CASH_REQUEST_CONFLICT', 'Este identificador ya corresponde a otro movimiento de caja', 409);
+        }
+        return { id: existing.id };
+      }
+    }
     const day = requireOpenDay(db);
     const id = db.run(
-      'INSERT INTO cash_movements (business_day_id, direction, kind, amount, reason, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO cash_movements (business_day_id, direction, kind, amount, reason, created_by, created_at, requires_review, client_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       day.id,
       input.direction,
       input.kind,
@@ -250,8 +298,30 @@ export function registerCashMovement(
       input.reason,
       actor.userId,
       nowIso(),
+      input.direction === 'out' && input.kind.trim().toLocaleLowerCase('es') === 'gasto' ? 1 : 0,
+      input.clientRequestId ?? null,
     );
     audit(db, actor, 'cash.movement', { entity: 'cash_movement', entityId: id, after: input, reason: input.reason });
     return { id };
+  });
+}
+
+export function listExpenses(db: Db, actor: Actor) {
+  assertCan(db, actor, 'cash.movement');
+  return db.all(`SELECT m.id, m.business_day_id, m.reason AS name, m.amount, m.created_at, m.reviewed_at,
+      creator.name AS created_by_name, reviewer.name AS reviewed_by_name
+    FROM cash_movements m JOIN users creator ON creator.id = m.created_by
+    LEFT JOIN users reviewer ON reviewer.id = m.reviewed_by
+    WHERE m.requires_review = 1 ORDER BY m.id DESC LIMIT 200`);
+}
+
+export function reviewExpense(db: Db, actor: Actor, id: number, reason = 'Revisión de gasto'): void {
+  assertCan(db, actor, 'day.review_pending');
+  db.tx(() => {
+    const expense = db.get('SELECT * FROM cash_movements WHERE id = ? AND requires_review = 1', id);
+    if (!expense) throw notFound('El gasto');
+    if (expense.reviewed_at) return;
+    db.run('UPDATE cash_movements SET reviewed_by = ?, reviewed_at = ?, review_reason = ? WHERE id = ?', actor.userId, nowIso(), reason, id);
+    audit(db, actor, 'expense.reviewed', { entity: 'cash_movement', entityId: id, reason });
   });
 }
